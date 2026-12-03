@@ -15,7 +15,7 @@ if (!i18next.isInitialized) {
     ns: ['translation'],
     defaultNS: 'translation',
     interpolation: { escapeValue: false },
-    initImmediate: false,
+    initAsync: false,
     resources: {
       en: { translation: en },
       zh: { translation: zh },
