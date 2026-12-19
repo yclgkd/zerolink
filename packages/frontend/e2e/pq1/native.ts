@@ -43,6 +43,7 @@ test('a browser without X-Wing cannot establish a channel', async () => {
         })
       );
     }
+    expect(await page.evaluate(() => window.probe.supportsNativeXWing())).toBe(false);
     await expect(page.evaluate(() => window.probe.generate())).rejects.toThrow(
       /keyUsages|not supported|NotSupported/i
     );
@@ -60,6 +61,7 @@ for (const [name, receiver, sender] of [
     const profile = join(root, 'receiver');
     try {
       const first = await run(profile, receiver, async (page) => {
+        expect(await page.evaluate(() => window.probe.supportsNativeXWing())).toBe(true);
         await page.evaluate(() => window.probe.fixed());
         await page.evaluate(() => window.probe.mlKemOnly());
         await expect(page.evaluate(() => window.probe.generate(true))).rejects.toThrow(
