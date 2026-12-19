@@ -49,3 +49,36 @@ function sortKeys(value: unknown): unknown {
 
   return value;
 }
+
+/**
+ * JSON.parse validates the syntax but collapses duplicate names. Scan the original
+ * tokens before handing the parsed value to any schema that might strip fields.
+ * Callers must enforce the HTTP body size limit before decoding.
+ */
+export function parseUniqueJson(
+  raw: string,
+  forbidden: ReadonlySet<string>,
+  strictNumbers: boolean
+): unknown {
+  const parsed: unknown = JSON.parse(raw);
+  const scopes: Set<string>[] = [];
+  const tokens = /"[^"\\]*(?:\\.[^"\\]*)*"\s*:?|[{}]|-?[0-9][0-9.eE+-]*/gu;
+  for (const [token] of raw.matchAll(tokens)) {
+    if (token === '{') scopes.push(new Set());
+    else if (token === '}') scopes.pop();
+    else if (token.endsWith(':')) {
+      const key: string = JSON.parse(token.slice(0, -1));
+      const scope = scopes.at(-1);
+      if (!scope || scope.has(key) || key === '__proto__' || forbidden.has(key))
+        throw new Error('Invalid protocol field');
+      scope.add(key);
+    } else if (
+      strictNumbers &&
+      token[0] !== '"' &&
+      (!/^(0|[1-9][0-9]*)$/u.test(token) || !Number.isSafeInteger(Number(token)))
+    ) {
+      throw new Error('Invalid protocol number');
+    }
+  }
+  return parsed;
+}

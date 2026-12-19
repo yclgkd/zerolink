@@ -33,7 +33,7 @@ function binaryToBytes(binary: string): Uint8Array {
   return bytes;
 }
 
-function encodeBase64Url(bytes: Uint8Array): Base64Url {
+export function encodeBase64Url(bytes: Uint8Array): Base64Url {
   return btoa(bytesToBinary(bytes))
     .replaceAll('+', '-')
     .replaceAll('/', '_')
@@ -54,7 +54,7 @@ function toArrayBuffer(bytes: Uint8Array): ArrayBuffer {
   return Uint8Array.from(bytes).buffer;
 }
 
-async function sha256Bytes(chunks: readonly Uint8Array[]): Promise<Uint8Array> {
+export async function sha256Bytes(chunks: readonly Uint8Array[]): Promise<Uint8Array> {
   const totalLength = chunks.reduce((sum, chunk) => sum + chunk.byteLength, 0);
   const merged = new Uint8Array(totalLength);
   let offset = 0;
@@ -68,7 +68,7 @@ async function sha256Bytes(chunks: readonly Uint8Array[]): Promise<Uint8Array> {
   return new Uint8Array(digest);
 }
 
-async function sha256Hex(chunks: readonly Uint8Array[]): Promise<HexString> {
+export async function sha256Hex(chunks: readonly Uint8Array[]): Promise<HexString> {
   const digest = await sha256Bytes(chunks);
   return Array.from(digest, (byte) => byte.toString(16).padStart(2, '0')).join('') as HexString;
 }
