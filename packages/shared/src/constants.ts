@@ -385,3 +385,21 @@ export const WS_SUBSCRIBE_TIMEOUT_MS = 5_000 as const;
 
 /** Fallback polling interval when WebSocket is unavailable (ms). */
 export const POLL_INTERVAL_MS = 18_000 as const;
+
+// Frozen v0.9 contract. The v0.8 routes and domain labels stay unchanged.
+export const CRYPTO_SUITE = {
+  RSA: 'RSA-OAEP-256',
+  PQ1: 'MLKEM768-X25519',
+} as const;
+
+export const PQ1 = {
+  PUBLIC_BYTES: 1216,
+  SEED_BYTES: 32,
+  CIPHERTEXT_BYTES: 1120,
+  SALT_BYTES: 32,
+  CHALLENGE_ID_BYTES: 16,
+  SEED_FORMAT: 'raw-seed-v1',
+  SHARE: '/s/pq1/:uuid',
+  MANAGE: '/m/pq1/:uuid',
+  CREATE_BEGIN: '/api/pq1/create_begin/:uuid',
+} as const;
