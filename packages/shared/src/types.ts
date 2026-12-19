@@ -1,4 +1,4 @@
-import type { ChannelState, ChannelTtlMs, SecurityProfile } from './constants.ts';
+import type { ChannelState, ChannelTtlMs, CRYPTO_SUITE, SecurityProfile } from './constants.ts';
 
 // ─── Branded Primitive Types ──────────────────────────────────────────────────
 
@@ -754,3 +754,5 @@ export type ApiResponse<T> = T | ErrorResponse;
 export type Result<T, E = string> =
   | { readonly ok: true; readonly data: T }
   | { readonly ok: false; readonly error: E };
+
+export type CryptoSuite = (typeof CRYPTO_SUITE)[keyof typeof CRYPTO_SUITE];
