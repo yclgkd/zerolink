@@ -1,8 +1,11 @@
 import { encode } from 'cborg';
 import { describe, expect, it } from 'vitest';
+import { file } from '../../../../protocol-fixtures/pq1.json';
+import { verifyPq1DeliveryProof } from '../pq1.ts';
 import {
   buildManageUrlWithFragment,
   buildShareUrlWithFragment,
+  computeCredentialPublicKeyFingerprint,
   computeSenderAuthFingerprintFromAttestation,
   computeSoftkeyPublicKeyFingerprint,
   deriveUpdateProofChallengeB64u,
@@ -176,6 +179,35 @@ describe('sender auth helpers', () => {
         rpOrigin: 'https://zerolink.test',
       })
     ).resolves.toBe(false);
+  });
+
+  it('binds a pq1 file proof to the pinned WebAuthn key, RP and origin', async () => {
+    const { op, uuid, receiverPubFpr, fileRef, ...meta } = file.intent;
+    const proof = await createWebAuthnDeliveryAuth(file.challenge as Base64Url);
+    const response = {
+      ok: true,
+      cryptoSuite: meta.cryptoSuite,
+      cipherVersion: meta.version,
+      deliveredAt: meta.timestamp + 1,
+      receiverPubFpr,
+      fileRef,
+      deliveryAuth: { ...proof, meta },
+    };
+    const pins = {
+      uuid,
+      receiverPubFpr,
+      senderAuthFpr: await computeCredentialPublicKeyFingerprint(proof.signer.publicKey),
+      rpId: 'zerolink.test',
+      rpOrigin: 'https://zerolink.test',
+    };
+    expect(await verifyPq1DeliveryProof(response, pins)).toBe(true);
+    for (const change of [
+      { senderAuthFpr: VALID_SENDER_AUTH_FPR },
+      { rpId: 'other.test' },
+      { rpOrigin: 'https://other.test' },
+    ]) {
+      expect(await verifyPq1DeliveryProof(response, { ...pins, ...change })).toBe(false);
+    }
   });
 
   it('verifies softkey delivery proofs against the deterministic challenge bytes', async () => {

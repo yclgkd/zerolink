@@ -5,6 +5,7 @@
   "exports": {
     ".": "./src/index.ts",
     "./constants": "./src/constants.ts",
+    "./pq1": "./src/pq1.ts",
     "./crypto/aes": "./src/crypto/aes.ts",
     "./crypto/kdf": "./src/crypto/kdf.ts",
     "./crypto/rsa": "./src/crypto/rsa.ts",
