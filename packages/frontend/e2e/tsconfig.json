@@ -3,6 +3,6 @@
   "compilerOptions": {
     "types": ["node"]
   },
-  "include": ["support/**/*.ts"],
+  "include": ["support/**/*.ts", "pq1/*.ts"],
   "exclude": ["../node_modules", "../dist"]
 }

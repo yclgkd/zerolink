@@ -17,6 +17,7 @@
     "test:e2e:release-verification": "playwright test -c playwright.verification.config.ts",
     "test:e2e:verification": "pnpm test:e2e:release-verification",
     "test:e2e:smoke": "playwright test -c playwright.smoke.config.ts",
+    "test:e2e:pq1": "playwright test -c playwright.pq1.config.ts",
     "typecheck": "tsc --noEmit && tsc --noEmit -p tsconfig.playwright.json && tsc --noEmit -p e2e/tsconfig.json",
     "typecheck:e2e:support": "tsc --noEmit -p e2e/tsconfig.json"
   },
