@@ -146,6 +146,13 @@ async function deriveArgon2idAesKey({
   }
 }
 
+// The pq1 wire contract fixes this cost. Never accept cost overrides from storage.
+export function deriveSeedWrappingKey(password: string, salt: Uint8Array): Promise<CryptoKey> {
+  assertPassword(password);
+  assertSaltLength(salt);
+  return deriveArgon2idAesKey({ password, salt, ...resolveArgon2idKdfParams() });
+}
+
 export async function wrapPrivateKey({
   privateKey,
   password,

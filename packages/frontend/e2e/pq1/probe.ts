@@ -1,19 +1,14 @@
-import { argon2idAsync } from '@noble/hashes/argon2.js';
 import {
-  ARGON2ID,
   CRYPTO_SUITE,
   decodeBase64Url,
   decodeSharePayload,
   deriveMultipartChunkIv,
   encodeBase64Url as encode,
-  PQ1,
 } from '@zerolink/shared';
 import {
   decryptAesGcm,
   decryptAesGcmRaw,
   encryptAesGcm,
-  encryptAesGcmRaw,
-  toBufferSource,
   unpadPlaintext,
 } from '@zerolink/shared/crypto/aes';
 import {
@@ -26,26 +21,17 @@ import {
   type Pq1LocalKey,
   Pq1LocalKeySchema,
   pq1ReceiverFingerprint,
-  pq1SeedAad,
   pq1TextAad,
 } from '@zerolink/shared/pq1';
 import vectors from '../../../../protocol-fixtures/pq1.json';
 import { verifyPq1Vectors } from '../../../shared/src/__tests__/helpers/pq1-vectors';
+import { createPq1ReceiverKey, recoverPq1ReceiverKey } from '../../src/crypto/pq1-keys';
 
 const suite = CRYPTO_SUITE.PQ1;
-// Test-only types for WebCrypto methods absent from the project's lib.dom.
-interface NativeKem {
+const kem = crypto.subtle as unknown as {
   generateKey(name: string, extractable: boolean, usages: string[]): Promise<CryptoKeyPair>;
-  importKey(
-    format: 'raw-public' | 'raw-seed',
-    bytes: Uint8Array,
-    name: string,
-    extractable: boolean,
-    usages: string[]
-  ): Promise<CryptoKey>;
-  exportKey(format: 'raw-public' | 'raw-seed', key: CryptoKey): Promise<ArrayBuffer>;
-}
-const kem = crypto.subtle as unknown as NativeKem;
+  exportKey(format: 'raw-seed', key: CryptoKey): Promise<ArrayBuffer>;
+};
 const random = (size: number) => crypto.getRandomValues(new Uint8Array(size));
 const decode = (value: string) => Uint8Array.from(decodeBase64Url(value));
 const passphrase = 'P0-local-test-only';
@@ -53,24 +39,6 @@ const message = new TextEncoder().encode('pq1');
 
 function check(ok: boolean) {
   if (!ok) throw new Error('Native conformance failure');
-}
-
-async function wrapKey(password: string, salt: Uint8Array) {
-  const bytes = await argon2idAsync(password, salt, {
-    m: ARGON2ID.MEMORY_COST_KB,
-    t: ARGON2ID.TIME_COST,
-    p: ARGON2ID.PARALLELISM,
-    version: 19,
-    dkLen: 32,
-  });
-  try {
-    return await crypto.subtle.importKey('raw', toBufferSource(bytes), 'AES-GCM', false, [
-      'encrypt',
-      'decrypt',
-    ]);
-  } finally {
-    bytes.fill(0);
-  }
 }
 
 const uuid = vectors.text.intent.uuid;
@@ -99,47 +67,15 @@ function store(record?: Pq1LocalKey, abort = false): Promise<Pq1LocalKey> {
 }
 
 async function generate(abort = false) {
-  check(isSecureContext);
-  const pair = await kem.generateKey(suite, true, ['encapsulateKey', 'decapsulateKey']);
-  const raw = new Uint8Array(await kem.exportKey('raw-public', pair.publicKey));
-  const seed = new Uint8Array(await kem.exportKey('raw-seed', pair.privateKey));
-  try {
-    check(raw.length === 1216 && seed.length === 32);
-    const salt = random(ARGON2ID.SALT_LENGTH);
-    const iv = random(12);
-    const key = await wrapKey(passphrase, salt);
-    const receiverPubFpr = await pq1ReceiverFingerprint(encode(raw));
-    const aad = pq1SeedAad(uuid, receiverPubFpr);
-    const wrapped = await encryptAesGcmRaw({ key, iv, plaintext: seed, aad });
-    await store(
-      Pq1LocalKeySchema.parse({
-        uuid,
-        cryptoSuite: suite,
-        receiverPubFpr,
-        senderAuthFpr: vectors.senderAuthFpr,
-        updatedAt: Date.now(),
-        state: 'pending',
-        wrappedSeed: {
-          format: PQ1.SEED_FORMAT,
-          iv: encode(iv),
-          encryptedSeed: encode(wrapped.ciphertext),
-          kdf: {
-            kdfType: 'argon2id',
-            version: 19,
-            m: ARGON2ID.MEMORY_COST_KB,
-            t: ARGON2ID.TIME_COST,
-            p: ARGON2ID.PARALLELISM,
-            salt: encode(salt),
-          },
-        },
-      }),
-      abort
-    );
-    await recover();
-    return encode(raw);
-  } finally {
-    seed.fill(0);
-  }
+  const { receiverPubRaw, record } = await createPq1ReceiverKey(
+    uuid,
+    vectors.senderAuthFpr,
+    passphrase,
+    Date.now()
+  );
+  await store(record, abort);
+  await recover();
+  return receiverPubRaw;
 }
 
 async function send(publicKey: string) {
@@ -161,19 +97,8 @@ async function send(publicKey: string) {
 }
 
 async function recover(password = passphrase) {
-  const { wrappedSeed: record, receiverPubFpr } = Pq1LocalKeySchema.parse(await store());
-  const key = await wrapKey(password, decode(record.kdf.salt));
-  const seed = await decryptAesGcmRaw({
-    key,
-    iv: decode(record.iv),
-    ciphertext: decode(record.encryptedSeed),
-    aad: pq1SeedAad(uuid, receiverPubFpr),
-  });
-  try {
-    return await importXWingSeed(seed);
-  } finally {
-    seed.fill(0);
-  }
+  const record = await store();
+  return recoverPq1ReceiverKey(record, password, { uuid, receiverPubFpr: record.receiverPubFpr });
 }
 
 type Packet = Awaited<ReturnType<typeof send>>;
