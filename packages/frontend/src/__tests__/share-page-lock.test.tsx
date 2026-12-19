@@ -392,7 +392,9 @@ describe('SharePage – lock flow', () => {
   it('keeps the fragment in place when sessionStorage persistence fails but still locks successfully', async () => {
     const fetchSpy = getFetchSpy();
     mockPublicState(fetchSpy, 'waiting');
-    const setItemSpy = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {
+    // Node and jsdom can expose different Storage constructors.
+    const storagePrototype: Storage = Object.getPrototypeOf(window.sessionStorage);
+    const setItemSpy = vi.spyOn(storagePrototype, 'setItem').mockImplementation(() => {
       throw new Error('sessionStorage disabled');
     });
     const consoleErrorSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined);
@@ -411,6 +413,7 @@ describe('SharePage – lock flow', () => {
         expect(lockChannelMock).toHaveBeenCalledTimes(1);
       });
       expect(lockChannelMock.mock.calls[0]?.[0]?.lockSecretB64u).toBe(VALID_LOCK_SECRET);
+      expect(setItemSpy).toHaveBeenCalledWith(LOCK_SECRET_SESSION_STORAGE_KEY, VALID_LOCK_SECRET);
       expect(replaceStateSpy).not.toHaveBeenCalled();
     } finally {
       consoleErrorSpy.mockRestore();
