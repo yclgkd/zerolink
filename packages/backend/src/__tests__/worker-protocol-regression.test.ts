@@ -2,6 +2,7 @@ import type { Base64Url, HexString, LockChallenge, UUID } from '@zerolink/shared
 import { computeIntentHash, deriveUpdateProofChallengeB64u } from '@zerolink/shared';
 import { beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
+import { verifyPq1Vectors } from '../../../shared/src/__tests__/helpers/pq1-vectors.ts';
 import { verifyAttestation } from '../crypto/attestation.ts';
 import {
   asBase64Url,
@@ -168,6 +169,7 @@ beforeEach(() => {
 });
 
 describe('worker protocol regression suite', () => {
+  it('reproduces the frozen pq1 bytes without enabling pq1 routes', verifyPq1Vectors);
   it('keeps the secure happy path green through real worker routes', async () => {
     const { harness, uuid, authenticator, receiverPubFpr } = await createSecureLockedChannel(1);
     const { payload, cookieHeader } = await beginCompound(harness, uuid);
