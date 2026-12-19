@@ -17,15 +17,12 @@ import {
   importXWingSeed,
   supportsNativeXWing,
 } from '@zerolink/shared/crypto/xwing';
-import {
-  type Pq1LocalKey,
-  Pq1LocalKeySchema,
-  pq1ReceiverFingerprint,
-  pq1TextAad,
-} from '@zerolink/shared/pq1';
+import { pq1ReceiverFingerprint, pq1TextAad } from '@zerolink/shared/pq1';
 import vectors from '../../../../protocol-fixtures/pq1.json';
 import { verifyPq1Vectors } from '../../../shared/src/__tests__/helpers/pq1-vectors';
 import { createPq1ReceiverKey, recoverPq1ReceiverKey } from '../../src/crypto/pq1-keys';
+
+import { createPq1ReceiverKeyStorage } from '../../src/crypto/storage';
 
 const suite = CRYPTO_SUITE.PQ1;
 const kem = crypto.subtle as unknown as {
@@ -42,28 +39,11 @@ function check(ok: boolean) {
 }
 
 const uuid = vectors.text.intent.uuid;
-function store(record?: Pq1LocalKey, abort = false): Promise<Pq1LocalKey> {
-  return new Promise((resolve, reject) => {
-    const open = indexedDB.open('zerolink-crypto', 1);
-    open.onupgradeneeded = () =>
-      open.result.createObjectStore('receiver-keys', { keyPath: 'uuid' });
-    open.onerror = () => reject(open.error);
-    open.onsuccess = () => {
-      const db = open.result;
-      const tx = db.transaction('receiver-keys', record ? 'readwrite' : 'readonly');
-      const keys = tx.objectStore('receiver-keys');
-      const request = record ? keys.add(record) : keys.get(uuid);
-      tx.oncomplete = () => {
-        db.close();
-        resolve(record ?? request.result);
-      };
-      tx.onabort = () => {
-        db.close();
-        reject(new Error('Storage transaction aborted'));
-      };
-      if (abort) tx.abort();
-    };
-  });
+const storage = createPq1ReceiverKeyStorage();
+async function store() {
+  const record = await storage.load(uuid);
+  if (!record) throw new Error('Missing receiver key');
+  return record;
 }
 
 async function generate(abort = false) {
@@ -73,7 +53,22 @@ async function generate(abort = false) {
     passphrase,
     Date.now()
   );
-  await store(record, abort);
+  if (abort) {
+    const add = IDBObjectStore.prototype.add;
+    IDBObjectStore.prototype.add = function (value) {
+      const request = add.call(this, value);
+      request.addEventListener('success', () => this.transaction.abort());
+      return request;
+    };
+    try {
+      await storage.reserve(record);
+    } finally {
+      IDBObjectStore.prototype.add = add;
+    }
+  } else {
+    await storage.checkWritable();
+    await storage.reserve(record);
+  }
   await recover();
   return receiverPubRaw;
 }
@@ -103,7 +98,7 @@ async function recover(password = passphrase) {
 
 type Packet = Awaited<ReturnType<typeof send>>;
 async function receive(packet: Packet) {
-  const { receiverPubFpr } = Pq1LocalKeySchema.parse(await store());
+  const { receiverPubFpr } = await store();
   const { cryptoSuite, kemCiphertext, kdfSalt } = packet;
   const { key, context } = await decapsulatePq1(
     await recover(),
