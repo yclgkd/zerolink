@@ -166,3 +166,62 @@ Admin-mode 绑定不变量：`secure` channel 在 `create_finish` 必须使用 `
 - 新 fixture 统一追加到 `protocol-fixtures/selfhost-contract-v1.json`
 - 不要把协议常量散落到多个测试文件里
 - fixture 变更按契约变更处理：文档、JSON、测试必须一起更新
+
+## v0.9.0 双协议契约（P0 / P1）
+
+以下条款冻结后续实现的输入与输出。当前发布路径仍运行上面的 v0.8 契约。共享入口 [@zerolink/shared/pq1](../packages/shared/src/pq1.ts) 提供校验与字节构造，不启动新路由、迁移、官网倒计时或浏览器降级。
+
+### 套件和请求边界
+
+| 项目 | RSA | pq1 |
+| --- | --- | --- |
+| 不可变 `cryptoSuite` | `RSA-OAEP-256` | `MLKEM768-X25519` |
+| 分享和管理路径 | `/s/:uuid#k=…[&af=…]` 和 `/m/:uuid[#wk=…]` | `/s/pq1/:uuid#k=…&af=…` 和 `/m/pq1/:uuid[#wk=…]` |
+| POST 创建入口 | `/api/create_begin/:uuid` | `/api/pq1/create_begin/:uuid` |
+| 接收方和载荷 | 原 JWK、SPKI 指纹、`encContentKey` | `receiverPubRaw`、域隔离指纹、每份载荷一组 `kemCiphertext` 和 `kdfSalt` |
+
+- 仅在旧创建入口、已确定为 RSA 的通道、完整匹配旧结构且无新协议字段的历史记录或本地密钥上使用旧解析器。旧请求、响应、WS、AAD、指纹、签名及存储保持原样。缺少套件、空值、未知值、混合材料均不能触发通用 RSA 回退。先限流和限制请求大小，再用 `parseChannelJson` 检查原始 JSON，拒绝任意深度的重复键（含转义别名）、跨套件字段及 pq1 未知字段。解析后不得再推断被剔除的字段。
+- pq1 路径公开套件。首次锁定要求唯一合法的 `k` 和 `af`，也可从同一已验证会话恢复。锁定后保留本地锚点。Quick 管理链接使用唯一的原格式 `wk`，Secure 使用 Passkey。核对创建响应的套件、UUID、完整同源路径且无查询参数和片段后才拼接片段。片段、密钥、口令和明文不得进入网络、日志或追踪。切换套件必须新建通道。
+- 复用原表中的其余端点、错误封套、挑战、cookie、nonce 和版本规则。除策略、文件策略、心跳、关闭帧与错误外，pq1 通道 JSON 顶层必须有套件。GET 按服务端记录分派，客户端与路径和本地预期核对。POST 同时核对路径、请求、记录及意图的 UUID 和套件。错配在写入、消耗挑战前拒绝。旧后端返回 404 时停止。
+- 创建 begin 明确传入 TTL，响应回显 UUID 和套件，核对后才生成凭证。finish 回显 UUID 和套件。空锁定密钥占位记录不算创建完成。锁定和管理 begin 传 UUID 与套件。锁定提交复算公钥指纹。管理 begin 仅在锁定后同时返回原始公钥和指纹。Quick 可用 password 或 WebAuthn，Secure 必须用 WebAuthn，`softkey` 别名仅保留给 RSA。
+- pq1 的 public 和 WS `state_changed` 都带记录版本。waiting 不带指纹，locked 和 delivered 必须带指纹。subscribe 绑定 UUID 和套件。推送只刷新显示，乱序不能改变套件。文件 initiate 和 complete 都绑定 `channelUuid`、套件和上传会话，complete 明确传入 `chunkCount`。服务端保留对象归属、ETag、哈希、容量、顺序与下载授权校验。字段以 [严格结构定义](../packages/shared/src/pq1-schemas.ts) 为准。
+
+### pq1 字节定义
+
+`||` 表示字节串拼接。下表中的用途标签 `D(x)` 为 UTF-8 编码的 `ZeroLink/pq1/MLKEM768-X25519/`、ASCII 用途名和单个零字节。此处 D(x) 与下文的截止时间 D 无关。`H` 为 SHA-256，`J` 为递归按键名排序的紧凑 UTF-8 JSON，数组保序。协议键名、签名字符串均限定为 ASCII，存储键仅允许字母、数字与 `_./-`。整数使用 0 到 2^53−1 的十进制表示，不接受负号、小数或指数。时间戳用 UTC Unix 毫秒。UUID 为 21 个 NanoID 字符的原文。摘要、指纹、证明用小写十六进制，参与拼接时保留其 ASCII 表示。其余二进制采用无填充规范 Base64URL，尾部空闲位为零，参与拼接时先解码。JSON 内仍使用编码字符串。
+
+| 结果 | 输入及计算 |
+| --- | --- |
+| 接收方指纹 | `hex(H(D(receiver) || raw-public[1216]))` |
+| 锁定密钥 | `H(D(lock-key) || uuid || k[32])` |
+| 锁定证明 | `hex(HMAC-SHA-256(lockKey, D(lock-proof) || J({uuid,lockChallengeId,lockChallenge,receiverPubFpr})))`，ID 为 16 字节，挑战为 32 字节 |
+| 本地种子 AAD | `D(seed) || J({uuid,receiverPubFpr,format:"raw-seed-v1"})` |
+| 材料摘要 | `materialHash = hex(H(D(material) || kemCiphertext[1120] || kdfSalt[32]))` |
+| 上下文 C | `{uuid,version,receiverPubFpr,payloadKind,materialHash}`，version 为更新意图的提交前版本 |
+| HKDF info 和文本 AAD | 分别为 `D(content-key) || J(C)`、`D(text) || J(C)`。文本 `aad` 必须等于重算结果的 Base64URL |
+| 分片 AAD 和 IV | `D(chunk) || J({...C,index,chunkCount,chunkSizeBytes,totalPlaintextBytes})`，从 0 开始的 uint32 索引按大端补齐至 96 位，与随机 12 字节 base IV 异或 |
+| 意图摘要 | `intentHash = hex(H(J(intent)))`，包含套件、UUID、操作、版本、时间戳与 24 字节 nonce |
+| 更新挑战 | `H(D(update) || uuid || intentHash)`，用于独立投递证明 |
+| 删除挑战 | `H(D(delete) || uuid || challengeId[16] || intentHash || seed[32])`，只需原管理认证 |
+
+1. 接收方只用原生 WebCrypto 生成密钥。导出 32 字节 raw-seed 后，以原 Argon2id v19（65536 KiB、3 轮、并行度 1、独立 16 字节盐、32 字节输出）和 AES-256-GCM（随机 12 字节 IV、16 字节标签）加密。IndexedDB 保持 `zerolink-crypto` / `receiver-keys` / v1 / UUID。先以事务新增 pending，等提交和不可导出私钥回读验证成功再锁定，确认同一指纹后转为 confirmed。结果不明时保留，不覆盖、不批量迁移。
+2. 每次更新为整份文本或整份文件做一次原生封装，使用不可导出 HKDF 基础密钥、全新 32 字节盐和 HKDF-SHA-256 派生不可导出 AES-256-GCM 密钥。保留原文本填充和文件封套，标签附在密文末尾。分片总数等于总明文长度除以分片大小向上取整，末片以外均为满片，每片增加 16 字节标签。重试复用相同密文或整份重新封装并换 IV。
+3. 更新额外签署接收方指纹、必填 `payloadKind`、`expireAt`（整数或显式 null）及唯一完整 `cipherBundle` 或 `fileRef`。删除不带载荷。Quick 对挑战原始字节做 ES256 签名，传 64 字节 P1363 的小写十六进制。WebAuthn 按原规则绑定挑战、RP 和来源。提交成功才递增记录版本。解密按 `deliveryAuth.meta.version === cipherVersion` 重建原意图，先核对套件、公钥、固定的发送者 SPKI 指纹、签名、摘要和防回放状态。全部解密成功后才记录 `lastAcceptedDelivery = {version,deliveryHash:intentHash,acceptedAt}`，同版本不同摘要或版本回退均拒绝。仅 RSA 可在锚点和证明同时缺失时走旧流程。
+4. 服务端持有锁定校验值，不能独立证明接收者身份。发送前从公钥复算指纹并带外核码。可信前端和原链接是前提。管理和发布签名仍为传统算法，不支持 KEM 的设备仍可查看状态、经原管理认证删除。浏览器能力、密钥丢失、认证失败分别处理，失败不清理非终态记录。
+
+### 部署与截止时间
+
+`GET /api/crypto_policy` 返回 `Cache-Control: no-store` 和 `{ok:true,createPolicy,serverTime,rsaSunsetAt}`。两个时间值为毫秒，未设置截止时为 null。前端只用于展示，服务端在创建 begin 和 finish 提交时分别检查。部署类型来自可信配置。配置时间使用 `YYYY-MM-DDTHH:mm:ss[.SSS]Z`。
+
+- 官网的首次切换时刻 T0 来自固定发布记录 `activatedAt`。必须显式指定 `CRYPTO_CREATE_POLICY=pq-only` 和 `RSA_SUNSET_AT=D=T0+604800000 ms`。切换前沿用 RSA 创建，自 T0 起仅允许 pq1，跨 T0 的未完成 RSA 创建拒绝。重启、补丁与回退不能改变 T0 或延后 D。
+- 自部署默认 `dual` 且无截止。可选 `rsa-only` 或 `pq-only`，只影响新建。显式截止仅允许搭配 `pq-only`，独立于官网。无效或矛盾配置阻止启动或发布。无法确认策略时暂停新建，存量访问继续执行最后有效策略。
+- 每次访问、写入提交和授权前重查旧有效期。读取使用当前到期时间。投递时显式 null 恢复为 `createdAt + ttl`，整数则直接使用签署的时间。仅 RSA 应用 `min(原协议算出的有效期, D)`，不改签名中的 `expireAt`。达到有效期立即按终态处理，覆盖状态、管理、密文、实时连接和文件代理，过期或删除不复活。挑战和文件令牌不得越界，S3 直签无法及时失效或撤销时拒绝启用截止。关闭 WS 并异步幂等清理，不能撤回已下载字节。
+- 错误沿用 `{ok:false,code}`。格式错误或混合字段为 400 `BAD_REQUEST`，禁止新建为 403 `CRYPTO_CREATE_FORBIDDEN`，合法但与通道冲突的套件为 409 `CRYPTO_SUITE_MISMATCH`，策略不可用为 503 `CRYPTO_POLICY_UNAVAILABLE`。终态优先返回 404 `NOT_FOUND`。认证沿用既有错误，不泄露底层解密原因。
+
+### 验证与审查范围
+
+[v0.8.0 合成样本](../protocol-fixtures/rsa-v0.8.0.json) 由标签 `9e3a4d1` 的加密函数生成，包含受保护的测试密钥、历史链接、签名文本和两片文件。原 v1 向量不变。[pq1 样本](../protocol-fixtures/pq1.json) 使用 [X-Wing 草案 11 附录 C](https://datatracker.ietf.org/doc/html/draft-connolly-cfrg-xwing-kem-11#appendix-C) 前两组公开材料。参数对照 [Chrome 指南](https://developer.chrome.com/docs/modern-web-guidance/guides/security/client-side-encryption) 和 [WebCrypto 草案](https://wicg.github.io/webcrypto-modern-algos/)。不兼容变更必须使用新标识。
+
+- `pnpm test` 验证旧密钥回读、策略时间边界及损坏样本。`pnpm test:protocol` 需要独立测试数据库，Worker 测试与 Go 分别复算向量。这个阶段没有新生产路由或数据库迁移。
+- 将 `PQ1_BROWSER_A` 和 `PQ1_BROWSER_B` 指向两个不同的可执行文件，运行 `pnpm --filter @zerolink/frontend test:e2e:pq1`。缺少原生能力或构建相同会失败。使用临时配置、真实 IndexedDB 和进程重启，不录制 trace。已测 Chrome 159.0.8154.108 与 Brave（Chromium 159.0.8154.59）双向，以 Chromium 145.0.7632.6 为负对照。将 `PQ1_BROWSER_LEGACY` 指向不支持该能力的 Chromium 可执行文件即可复现。省略时在内置 Chromium 中模拟密钥生成失败。
+- 本阶段覆盖协议字节与设计边界。生产服务执行截止、真实存储升级、移动设备、跨版本原地回滚与独立安全复核仍需后续集成验收。
