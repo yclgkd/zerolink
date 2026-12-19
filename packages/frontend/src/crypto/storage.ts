@@ -1,9 +1,18 @@
 import type { HexString, UUID, WrappedPrivateKey } from '@zerolink/shared';
+import { LegacyLocalKeySchema, type Pq1LocalKey, Pq1LocalKeySchema } from '@zerolink/shared/pq1';
+
+export interface Pq1ReceiverKeyStorage {
+  checkWritable(): Promise<void>;
+  load(uuid: string): Promise<Pq1LocalKey | null>;
+  reserve(record: Pq1LocalKey): Promise<void>;
+  confirm(record: Pq1LocalKey): Promise<boolean>;
+  discardPending(record: Pq1LocalKey): Promise<boolean>;
+}
 
 export interface LastAcceptedDelivery {
   version: number;
-  deliveryHash?: HexString | string;
-  ciphertextHash?: HexString | string;
+  deliveryHash?: HexString | string | undefined;
+  ciphertextHash?: HexString | string | undefined;
   acceptedAt: number;
 }
 
@@ -13,8 +22,8 @@ export interface LastAcceptedDelivery {
 export interface ReceiverKeyEnvelope {
   uuid: UUID | string;
   receiverPubFpr: HexString | string;
-  senderAuthFpr?: HexString | string;
-  lastAcceptedDelivery?: LastAcceptedDelivery;
+  senderAuthFpr?: HexString | string | undefined;
+  lastAcceptedDelivery?: LastAcceptedDelivery | undefined;
   wrappedPrivateKey: WrappedPrivateKey;
   updatedAt: number;
 }
@@ -66,18 +75,6 @@ function requestToPromise<T>(request: IDBRequest<T>, operation: string): Promise
   });
 }
 
-async function withTransaction<T>(
-  dbPromise: Promise<IDBDatabase>,
-  storeName: string,
-  mode: IDBTransactionMode,
-  operation: (store: IDBObjectStore) => Promise<T>
-): Promise<T> {
-  const db = await dbPromise;
-  const transaction = db.transaction(storeName, mode);
-  const store = transaction.objectStore(storeName);
-  return operation(store);
-}
-
 function initializeDatabase(
   dbName: string,
   version: number,
@@ -111,30 +108,118 @@ function initializeDatabase(
 export function createIndexedDbReceiverKeyStorage(
   options: IndexedDbReceiverKeyStorageOptions = {}
 ): ReceiverKeyStorage {
+  return createReceiverKeyStores(options);
+}
+
+export function createPq1ReceiverKeyStorage(
+  options: IndexedDbReceiverKeyStorageOptions = {}
+): Pq1ReceiverKeyStorage {
+  return createReceiverKeyStores(options).pq1;
+}
+
+function createReceiverKeyStores(
+  options: IndexedDbReceiverKeyStorageOptions
+): ReceiverKeyStorage & { pq1: Pq1ReceiverKeyStorage } {
   const dbName = options.dbName ?? 'zerolink-crypto';
   const storeName = options.storeName ?? 'receiver-keys';
   const version = options.version ?? 1;
 
-  const dbPromise = initializeDatabase(dbName, version, storeName);
+  let dbPromise: Promise<IDBDatabase> | undefined;
+
+  async function transact<T>(
+    mode: IDBTransactionMode,
+    operation: (store: IDBObjectStore) => Promise<T>
+  ): Promise<T> {
+    try {
+      assertIndexedDbAvailable();
+      dbPromise ??= initializeDatabase(dbName, version, storeName).catch((error) => {
+        dbPromise = undefined;
+        throw error;
+      });
+      const db = await dbPromise;
+      const tx = db.transaction(storeName, mode, { durability: 'strict' });
+      // A successful request can still be rolled back before the transaction commits.
+      const done = new Promise<void>((resolve, reject) => {
+        tx.oncomplete = () => resolve();
+        tx.onabort = () => reject(keyStorageError('Storage transaction aborted', tx.error));
+      });
+      const [result] = await Promise.all([operation(tx.objectStore(storeName)), done]);
+      return result;
+    } catch (error) {
+      if (error instanceof Error && error.name === 'KeyStorageError') throw error;
+      throw keyStorageError('Receiver key storage failed');
+    }
+  }
+
+  async function read(store: IDBObjectStore, uuid: string): Promise<unknown> {
+    return requestToPromise(store.get(uuid), 'get');
+  }
+
+  function transition(expected: Pq1LocalKey, action: 'confirm' | 'discard') {
+    return transact('readwrite', async (store) => {
+      const value = await read(store, expected.uuid);
+      if (value === undefined) return false;
+      const current = Pq1LocalKeySchema.parse(value);
+      if (
+        current.receiverPubFpr !== expected.receiverPubFpr ||
+        current.senderAuthFpr !== expected.senderAuthFpr ||
+        current.wrappedSeed.encryptedSeed !== expected.wrappedSeed.encryptedSeed ||
+        current.wrappedSeed.iv !== expected.wrappedSeed.iv ||
+        current.wrappedSeed.kdf.salt !== expected.wrappedSeed.kdf.salt
+      )
+        return false;
+      if (current.state === 'confirmed') return action === 'confirm';
+      if (action === 'confirm') {
+        await requestToPromise(store.put({ ...current, state: 'confirmed' }), 'confirm');
+      } else {
+        await requestToPromise(store.delete(expected.uuid), 'discard');
+      }
+      return true;
+    });
+  }
 
   return {
-    async save(envelope) {
-      await withTransaction(dbPromise, storeName, 'readwrite', async (store) => {
-        await requestToPromise(store.put(envelope), 'put');
-      });
-    },
-
-    async load(uuid) {
-      return withTransaction(dbPromise, storeName, 'readonly', async (store) => {
-        const result = await requestToPromise(store.get(uuid), 'get');
-        return (result ?? null) as ReceiverKeyEnvelope | null;
-      });
-    },
-
-    async remove(uuid) {
-      await withTransaction(dbPromise, storeName, 'readwrite', async (store) => {
+    // Legacy operations must never read, replace or clear a pq1 reservation.
+    save: (envelope) =>
+      transact('readwrite', async (store) => {
+        const record = LegacyLocalKeySchema.parse(envelope);
+        const current = await read(store, record.uuid);
+        if (current !== undefined) LegacyLocalKeySchema.parse(current);
+        await requestToPromise(store.put(record), 'put');
+      }),
+    load: (uuid) =>
+      transact('readonly', async (store) => {
+        const value = await read(store, uuid);
+        return value === undefined ? null : LegacyLocalKeySchema.parse(value);
+      }),
+    remove: (uuid) =>
+      transact('readwrite', async (store) => {
+        const current = await read(store, uuid);
+        if (current === undefined) return;
+        LegacyLocalKeySchema.parse(current);
         await requestToPromise(store.delete(uuid), 'delete');
-      });
+      }),
+    pq1: {
+      checkWritable: () =>
+        transact('readwrite', async (store) => {
+          // This sentinel cannot be a channel UUID. Neither change is visible outside the transaction.
+          const key = await requestToPromise(store.add({ uuid: 'pq1:write-check' }), 'check');
+          await requestToPromise(store.delete(key), 'cleanup');
+        }),
+      load: (uuid) =>
+        transact('readonly', async (store) => {
+          const value = await read(store, uuid);
+          return value === undefined ? null : Pq1LocalKeySchema.parse(value);
+        }),
+      reserve: (input) =>
+        transact('readwrite', async (store) => {
+          const record = Pq1LocalKeySchema.parse(input);
+          if (record.state !== 'pending' || record.lastAcceptedDelivery)
+            throw keyStorageError('Expected a new pending key');
+          await requestToPromise(store.add(record), 'reserve');
+        }),
+      confirm: (record) => transition(record, 'confirm'),
+      discardPending: (record) => transition(record, 'discard'),
     },
   };
 }
