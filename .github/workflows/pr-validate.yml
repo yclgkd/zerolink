@@ -4,6 +4,7 @@ on:
   pull_request:
     branches:
       - main
+      - feat/v0-9-integration
     types: [opened, edited, synchronize, reopened, ready_for_review]
     paths-ignore:
       - ".github/ISSUE_TEMPLATE/**"
