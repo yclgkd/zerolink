@@ -162,7 +162,15 @@ export function createMockEnv(responder: (request: Request) => Promise<Response>
         headers: Object.fromEntries(request.headers.entries()),
       });
 
-      return responder(request);
+      const response = await responder(request);
+      if (
+        response.ok &&
+        ['/get_public_state', '/get_file_payload'].includes(new URL(request.url).pathname) &&
+        !response.headers.has('X-ZeroLink-Expires-At')
+      ) {
+        response.headers.set('X-ZeroLink-Expires-At', String(Date.now() + 86400000));
+      }
+      return response;
     },
   } as unknown as DurableObjectStub;
 

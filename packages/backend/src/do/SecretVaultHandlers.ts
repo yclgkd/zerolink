@@ -233,7 +233,7 @@ export async function handleGetPublicState(vc: VaultContext): Promise<Response> 
       // biome-ignore lint/complexity/useLiteralKeys: noPropertyAccessFromIndexSignature requires bracket notation on Record<string, unknown>
       body['receiverPubFpr'] = receiverFingerprint(record.receiver);
     }
-    return jsonResponse(body, 200);
+    return jsonResponse(body, 200, { 'X-ZeroLink-Expires-At': String(record.expiresAt) });
   } catch (error) {
     return mapError(error, { appEnv: vc.env.APP_ENV, handler: 'get_public_state' });
   }
@@ -298,7 +298,8 @@ export async function handleGetFilePayload(vc: VaultContext): Promise<Response> 
         cipherVersion: record.version - 1,
         deliveredAt: record.deliveredAt,
       },
-      200
+      200,
+      { 'X-ZeroLink-Expires-At': String(record.expiresAt) }
     );
   } catch (error) {
     return mapError(error, { appEnv: vc.env.APP_ENV, handler: 'get_file_payload' });
