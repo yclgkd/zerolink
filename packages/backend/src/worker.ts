@@ -1,12 +1,10 @@
 import {
   CompoundBeginRequestSchema,
-  CompoundCommitRequestSchema,
   CRYPTO_SUITE,
   CreateBeginRequestSchema,
   CreateFinishRequestSchema,
   LockBeginRequestSchema,
   LockCommitRequestSchema,
-  SoftkeyCompoundCommitRequestSchema,
 } from '@zerolink/shared';
 import {
   CRYPTO_ERRORS,
@@ -36,7 +34,12 @@ import {
   handleFileUploadComplete,
   handleFileUploadInitiate,
 } from './file-routes.ts';
-import { isPq1, RequestBodyTooLargeError, readJsonBody } from './request-body.ts';
+import {
+  isPq1,
+  parseCompoundCommit,
+  RequestBodyTooLargeError,
+  readJsonBody,
+} from './request-body.ts';
 import { applySecurityHeaders } from './security-headers.ts';
 import { creationError, deploymentPolicy, type PolicyEnv } from './worker-policy.ts';
 
@@ -455,8 +458,7 @@ async function handleCompoundBegin(
     return errorResponse('BAD_REQUEST', 400);
   }
 
-  if (isPq1(body)) return errorResponse('CRYPTO_SUITE_MISMATCH', 409);
-  const parsed = CompoundBeginRequestSchema.safeParse(body);
+  const parsed = (isPq1(body) ? Pq1BeginSchema : CompoundBeginRequestSchema).safeParse(body);
   if (!parsed.success) {
     return errorResponse('BAD_REQUEST', 400);
   }
@@ -479,14 +481,7 @@ async function handleCompoundCommit(
     return errorResponse('BAD_REQUEST', 400);
   }
 
-  if (isPq1(body)) return errorResponse('CRYPTO_SUITE_MISMATCH', 409);
-  const parsedWebAuthn = CompoundCommitRequestSchema.safeParse(body);
-  const parsedSoftkey = SoftkeyCompoundCommitRequestSchema.safeParse(body);
-  const parsedData = parsedSoftkey.success
-    ? parsedSoftkey.data
-    : parsedWebAuthn.success
-      ? parsedWebAuthn.data
-      : null;
+  const parsedData = parseCompoundCommit(body);
   if (!parsedData) {
     return errorResponse('BAD_REQUEST', 400);
   }

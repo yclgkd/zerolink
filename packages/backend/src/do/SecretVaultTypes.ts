@@ -1,5 +1,4 @@
 import type {
-  AssertionJSON,
   Base64Url,
   ChannelRecord,
   CipherBundle,
@@ -12,6 +11,7 @@ import type {
   StoredUpdateDeliveryProof,
   UnixMs,
 } from '@zerolink/shared';
+import type { Pq1CipherBundleSchema, Pq1CompoundCommitSchema } from '@zerolink/shared/pq1';
 import type { CommitCookieSignal } from '../commitTokens.ts';
 import type { PolicyEnv } from '../worker-policy.ts';
 
@@ -32,7 +32,8 @@ export interface SecretVaultEnv extends PolicyEnv {
   FILE_MULTIPART_SUPPORTED?: string;
 }
 
-export type VaultRecord = Omit<ChannelRecord, 'receiver'> & {
+export type VaultRecord = Omit<ChannelRecord, 'receiver' | 'cipherBundle'> & {
+  cipherBundle?: CommitDeliveryParams['cipherBundle'];
   cryptoSuite?: CryptoSuite;
   receiver?:
     | ReceiverIdentity
@@ -49,7 +50,7 @@ export interface CommitLockParams {
 }
 
 export interface CommitDeliveryParams {
-  cipherBundle?: CipherBundle;
+  cipherBundle?: CipherBundle | ReturnType<typeof Pq1CipherBundleSchema.parse>;
   fileRef?: MultipartFileRef;
   updateDeliveryProof?: StoredUpdateDeliveryProof;
   deliveredAt: UnixMs;
@@ -68,7 +69,7 @@ export interface CommitLockChallengeParams {
 export interface WebAuthnCompoundCommitParams {
   adminMode?: 'webauthn';
   uuid: string;
-  assertion: AssertionJSON;
+  assertion: LooseAssertionJson;
   intentHash: HexString;
   intent: ManageIntent;
 }
@@ -81,7 +82,10 @@ export interface SoftkeyCompoundCommitParams {
   intent: ManageIntent;
 }
 
-export type CompoundCommitParams = WebAuthnCompoundCommitParams | SoftkeyCompoundCommitParams;
+export type CompoundCommitParams =
+  | ReturnType<typeof Pq1CompoundCommitSchema.parse>
+  | WebAuthnCompoundCommitParams
+  | SoftkeyCompoundCommitParams;
 
 // ---------------------------------------------------------------------------
 // Internal interfaces (exported for use across split files)
