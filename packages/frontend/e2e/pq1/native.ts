@@ -44,9 +44,11 @@ test('a browser without X-Wing cannot establish a channel', async () => {
       );
     }
     expect(await page.evaluate(() => window.probe.supportsNativeXWing())).toBe(false);
-    await expect(page.evaluate(() => window.probe.generate())).rejects.toThrow(
-      /keyUsages|not supported|NotSupported/i
-    );
+    expect(await page.evaluate(() => window.probe.lock())).toEqual({
+      code: 'KEM_UNAVAILABLE',
+      begins: 0,
+      publicKey: '',
+    });
   });
 });
 
@@ -64,10 +66,17 @@ for (const [name, receiver, sender] of [
         expect(await page.evaluate(() => window.probe.supportsNativeXWing())).toBe(true);
         await page.evaluate(() => window.probe.fixed());
         await page.evaluate(() => window.probe.mlKemOnly());
-        await expect(page.evaluate(() => window.probe.generate(true))).rejects.toThrow(
-          'Storage transaction aborted'
+        await page.evaluate(() => window.probe.abortReservation());
+        const tab = await page.context().newPage();
+        await tab.goto(url);
+        await tab.waitForFunction(() => !!window.probe);
+        const attempts = await Promise.all(
+          [page, tab].map((p) => p.evaluate(() => window.probe.lock()))
         );
-        return page.evaluate(() => window.probe.generate());
+        const committed = attempts.filter((attempt) => attempt.publicKey);
+        expect(committed).toHaveLength(1);
+        expect(committed[0]?.code).toBe('LOCK_PENDING');
+        return committed[0]?.publicKey ?? '';
       });
       const other = await run(join(root, 'sender'), sender, (page) =>
         page.evaluate((raw) => window.probe.send(raw), first.value)
@@ -77,6 +86,7 @@ for (const [name, receiver, sender] of [
         .info()
         .annotations.push({ type: 'builds', description: `${other.version} to ${first.version}` });
       await run(profile, receiver, async (page) => {
+        await page.evaluate((raw) => window.probe.confirm(raw), first.value);
         await page.evaluate((packet) => window.probe.receive(packet), other.value);
         await page.evaluate((packet) => window.probe.negative(packet), other.value);
         await page.evaluate(() => Object.defineProperty(window, 'indexedDB', { value: undefined }));

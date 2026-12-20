@@ -1,4 +1,9 @@
-import type { HexString, LockBeginResponse, UnixMs } from '@zerolink/shared';
+import {
+  CRYPTO_SUITE,
+  type HexString,
+  type LockBeginResponse,
+  type UnixMs,
+} from '@zerolink/shared';
 import type { Argon2idKdfParams } from '@zerolink/shared/crypto/kdf';
 import { wrapPrivateKey } from '@zerolink/shared/crypto/kdf';
 import { exportReceiverPublicKeyToJwk, generateReceiverKeyPair } from '@zerolink/shared/crypto/rsa';
@@ -68,6 +73,9 @@ export async function executeLockChannel(
   deps: ResolvedDeps,
   input: LockChannelInput
 ): Promise<CryptoOrchestratorResult<LockChannelOutput>> {
+  if ('cryptoSuite' in input && input.cryptoSuite !== CRYPTO_SUITE.RSA) {
+    return toError('CRYPTO_SUITE_MISMATCH', 'lock.validate');
+  }
   const errPass = ensurePassphrase(input.passphrase, 'lock.validate', 'Passphrase');
   if (errPass) return errPass;
   const errLock = parseLockSecret(input.lockSecretB64u);
