@@ -1,3 +1,15 @@
+import { CRYPTO_SUITE } from '@zerolink/shared';
+import { parseChannelJson } from '@zerolink/shared/pq1';
+
+export function isPq1(value: unknown): value is { cryptoSuite: typeof CRYPTO_SUITE.PQ1 } {
+  return (
+    typeof value === 'object' &&
+    value !== null &&
+    'cryptoSuite' in value &&
+    value.cryptoSuite === CRYPTO_SUITE.PQ1
+  );
+}
+
 export const MAX_JSON_BODY_BYTES = 8 * 1024 * 1024;
 
 export class RequestBodyTooLargeError extends Error {
@@ -75,7 +87,10 @@ export async function readJsonBody(
   }
 
   try {
-    return JSON.parse(new TextDecoder().decode(bytes)) as unknown;
+    const raw = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+    // Select a parser only. The path and stored suite authorize the operation.
+    const suite = isPq1(JSON.parse(raw)) ? CRYPTO_SUITE.PQ1 : CRYPTO_SUITE.RSA;
+    return parseChannelJson(raw, suite, { parse: (value) => value });
   } catch {
     return null;
   }

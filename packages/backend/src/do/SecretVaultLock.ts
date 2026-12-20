@@ -28,7 +28,12 @@ import {
 import { assertUuidMatch, assertWaitingState } from './SecretVaultHttp.ts';
 import { buildRateLimitSubject, enforceRateLimit } from './SecretVaultRateLimit.ts';
 import { SecretVaultStateMachine } from './SecretVaultStateMachine.ts';
-import { loadActiveRecord, saveRecord, scheduleNextAlarm } from './SecretVaultStorage.ts';
+import {
+  assertSuite,
+  loadActiveRecord,
+  saveRecord,
+  scheduleNextAlarm,
+} from './SecretVaultStorage.ts';
 import {
   type CommitLockChallengeParams,
   LOCK_CHALLENGE_ID_BYTES,
@@ -132,6 +137,7 @@ export async function beginLockChallengeInternal(
 }> {
   return vc.ctx.blockConcurrencyWhile(async () => {
     const record = await loadActiveRecord(vc, now);
+    assertSuite(record, false);
     assertWaitingState(record);
     assertUuidMatch(record.uuid, uuid);
 
@@ -222,6 +228,7 @@ export async function commitLockChallengeInternal(
 ): Promise<{ commitCookieSignal?: CommitCookieSignal }> {
   await vc.ctx.blockConcurrencyWhile(async () => {
     const record = await loadActiveRecord(vc, now);
+    assertSuite(record, false);
     assertWaitingState(record);
     assertUuidMatch(record.uuid, uuid);
 

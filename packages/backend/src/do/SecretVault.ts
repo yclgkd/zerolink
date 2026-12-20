@@ -17,9 +17,11 @@ import {
   type StoredCredential,
   type UUID,
 } from '@zerolink/shared';
+import { Pq1CreateBeginSchema, Pq1CreateFinishSchema } from '@zerolink/shared/pq1';
 import { type AttestationVerificationResult, verifyAttestation } from '../crypto/attestation.ts';
 import { asUnixMs, decodeBase64Url, encodeBase64Url, getCryptoApi } from '../crypto/bytes.ts';
 import { generateCreationOptions } from '../crypto/webauthn.ts';
+import { isPq1 } from '../request-body.ts';
 import { creationError } from '../worker-policy.ts';
 import { beginCompoundChallengeInternal, commitCompoundInternal } from './SecretVaultCompound.ts';
 import {
@@ -43,6 +45,7 @@ import {
 import { beginLockChallengeInternal, commitLockChallengeInternal } from './SecretVaultLock.ts';
 import { SecretVaultStateMachine } from './SecretVaultStateMachine.ts';
 import {
+  assertSuite,
   finalizeTerminalRecord,
   finalizeTerminalState,
   loadActiveRecord,
@@ -274,7 +277,8 @@ export class SecretVault implements VaultContext {
     uuid: string,
     securityProfile: ChannelRecord['securityProfile'],
     now: number = Date.now(),
-    ttl: ChannelRecord['ttl'] = CHANNEL_TTL_MS.ONE_HOUR
+    ttl: ChannelRecord['ttl'] = CHANNEL_TTL_MS.ONE_HOUR,
+    pq1 = false
   ): Promise<Record<string, unknown>> {
     return this.ctx.blockConcurrencyWhile(async () => {
       const tombstone = await this.ctx.storage.get<StoredTerminalTombstone>(TERMINAL_TOMBSTONE_KEY);
@@ -290,13 +294,14 @@ export class SecretVault implements VaultContext {
         throw new StateTransitionError('INVALID_TRANSITION', 'channel already exists');
       }
 
-      const error = creationError(this.env, CRYPTO_SUITE.RSA, now);
+      const error = creationError(this.env, pq1 ? CRYPTO_SUITE.PQ1 : CRYPTO_SUITE.RSA, now);
       if (error) throw new StateTransitionError(error, 'creation policy');
       const cryptoApi = getCryptoApi();
       const challenge = cryptoApi.getRandomValues(new Uint8Array(CHALLENGE_BYTES));
 
       const expiresAt = asUnixMs(now + ttl);
       const record: ChannelRecord = {
+        ...(pq1 ? { cryptoSuite: CRYPTO_SUITE.PQ1 } : {}),
         uuid: uuid as UUID,
         state: CHANNEL_STATE.WAITING,
         createdAt: asUnixMs(now),
@@ -329,21 +334,29 @@ export class SecretVault implements VaultContext {
   }
 
   async commitCreate(params: {
+    cryptoSuite?: typeof CRYPTO_SUITE.PQ1;
     uuid: string;
     adminMode: 'webauthn' | 'password' | 'softkey';
-    attestation?: AttestationJSON;
+    attestation?: {
+      response: Pick<AttestationJSON['response'], 'attestationObject' | 'clientDataJSON'>;
+    };
     softkeyPubJwk?: ECDSAPublicKeyJWK;
     lockKeyB64u: Base64Url;
   }): Promise<void> {
     await this.ctx.blockConcurrencyWhile(async () => {
-      const record = await loadActiveRecord(this);
+      const record = await loadActiveRecord(this, Date.now(), true);
+      assertSuite(record, isPq1(params));
       assertUuidMatch(record.uuid, params.uuid);
       if (record.lockKey !== '') {
         throw new StateTransitionError('INVALID_TRANSITION', 'channel already finalized');
       }
 
       const checkPolicy = async () => {
-        const error = creationError(this.env, CRYPTO_SUITE.RSA, Date.now());
+        const error = creationError(
+          this.env,
+          isPq1(record) ? CRYPTO_SUITE.PQ1 : CRYPTO_SUITE.RSA,
+          Date.now()
+        );
         if (!error) return;
         if (error === 'CRYPTO_CREATE_FORBIDDEN') {
           await finalizeTerminalState(this, record.uuid, 'expired');
@@ -423,8 +436,7 @@ export class SecretVault implements VaultContext {
         };
       }
 
-      // biome-ignore lint/suspicious/noExplicitAny: transports mismatch between DOM and shared types
-      const updatedRecord: any = {
+      const updatedRecord: ChannelRecord = {
         ...record,
         adminMode: params.adminMode,
         adminCredential,
@@ -432,7 +444,8 @@ export class SecretVault implements VaultContext {
       };
 
       await checkPolicy();
-      await saveRecord(this, updatedRecord as ChannelRecord);
+      await saveRecord(this, updatedRecord);
+      if (params.adminMode !== 'webauthn') await this.ctx.storage.delete(CREATION_CHALLENGE_KEY);
       await scheduleNextAlarm(this);
     });
   }
@@ -519,7 +532,7 @@ export class SecretVault implements VaultContext {
       return jsonError('BAD_REQUEST', 400);
     }
 
-    const parsed = CreateBeginRequestSchema.safeParse(body);
+    const parsed = (isPq1(body) ? Pq1CreateBeginSchema : CreateBeginRequestSchema).safeParse(body);
     if (!parsed.success) {
       return jsonError('BAD_REQUEST', 400);
     }
@@ -529,9 +542,17 @@ export class SecretVault implements VaultContext {
         parsed.data.uuid,
         parsed.data.securityProfile,
         Date.now(),
-        parsed.data.ttl
+        parsed.data.ttl,
+        isPq1(parsed.data)
       );
-      return jsonResponse({ ok: true, creationOptions }, 200);
+      return jsonResponse(
+        {
+          ok: true,
+          creationOptions,
+          ...(isPq1(parsed.data) ? { cryptoSuite: CRYPTO_SUITE.PQ1, uuid: parsed.data.uuid } : {}),
+        },
+        200
+      );
     } catch (error) {
       return mapError(error, { appEnv: this.env.APP_ENV, handler: 'create_begin' });
     }
@@ -543,32 +564,24 @@ export class SecretVault implements VaultContext {
       return jsonError('BAD_REQUEST', 400);
     }
 
-    const parsed = CreateFinishRequestSchema.safeParse(body);
+    const parsed = (isPq1(body) ? Pq1CreateFinishSchema : CreateFinishRequestSchema).safeParse(
+      body
+    );
     if (!parsed.success) {
       return jsonError('BAD_REQUEST', 400);
     }
 
     try {
-      const isPasswordMode =
-        parsed.data.adminMode === 'password' || parsed.data.adminMode === 'softkey';
-      // biome-ignore lint/suspicious/noExplicitAny: complex union schema mismatch
-      const commitParams: any = {
-        uuid: parsed.data.uuid,
-        adminMode: parsed.data.adminMode,
-        attestation: parsed.data.adminMode === 'webauthn' ? parsed.data.attestation : undefined,
-        softkeyPubJwk: isPasswordMode
-          ? // biome-ignore lint/suspicious/noExplicitAny: Discriminated union narrowing in ternary
-            (parsed.data as any).softkeyPubJwk
-          : undefined,
-        lockKeyB64u: parsed.data.lockKeyB64u,
-      };
-      await this.commitCreate(commitParams);
-
+      const { uuid } = parsed.data;
+      const pq1 = isPq1(parsed.data);
+      await this.commitCreate(parsed.data);
+      const path = pq1 ? 'pq1/' : '';
       return jsonResponse(
         {
           ok: true,
-          shareUrl: `${this.env.RP_ORIGIN}/s/${parsed.data.uuid}`,
-          manageUrl: `${this.env.RP_ORIGIN}/m/${parsed.data.uuid}`,
+          ...(pq1 ? { cryptoSuite: CRYPTO_SUITE.PQ1, uuid } : {}),
+          shareUrl: `${this.env.RP_ORIGIN}/s/${path}${uuid}`,
+          manageUrl: `${this.env.RP_ORIGIN}/m/${path}${uuid}`,
         },
         200
       );
