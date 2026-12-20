@@ -106,18 +106,29 @@ async function loadActiveMultipartFileRef(
 
   const payload = (await response.json().catch(() => null)) as {
     ok?: boolean;
+    code?: string;
     fileRef?: MultipartFileRef;
     payloadTransport?: string;
   } | null;
+  if (
+    (response.status === 404 && payload?.code === 'NOT_FOUND') ||
+    (response.status === 409 && payload?.code === 'CHANNEL_NOT_DELIVERED')
+  )
+    return null;
   if (
     !response.ok ||
     !payload?.ok ||
     payload.payloadTransport !== 'multipart' ||
     !payload.fileRef
   ) {
-    return null;
+    throw new Error('inconclusive file lookup');
   }
-
+  if (
+    !Array.isArray(payload.fileRef.chunks) ||
+    !payload.fileRef.chunks.length ||
+    payload.fileRef.chunks.some((chunk) => !chunk?.storageKey?.startsWith(`files/${channelUuid}/`))
+  )
+    throw new Error('invalid file reference');
   return payload.fileRef;
 }
 
