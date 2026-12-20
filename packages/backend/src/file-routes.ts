@@ -323,6 +323,7 @@ function enforceFileUploadInitiateRateLimit(env: Env, subject: string, now: numb
 }
 
 interface FilePayloadLookupSuccess {
+  expiresAt: number;
   fileRef: MultipartFileRef;
   cipherVersion: number;
 }
@@ -396,13 +397,19 @@ async function forwardFilePayloadLookup(env: Env, uuid: string): Promise<FilePay
   return {
     ok: true,
     data: {
+      expiresAt: channelExpiry(response),
       fileRef: payload.fileRef,
       cipherVersion,
     },
   };
 }
 
-async function channelExists(env: Env, uuid: string): Promise<boolean> {
+function channelExpiry(response: Response) {
+  const expiry = Number(response.headers.get('X-ZeroLink-Expires-At'));
+  return Number.isSafeInteger(expiry) && expiry > 0 ? expiry : 0;
+}
+
+async function uploadAccess(env: Env, uuid: string): Promise<number | Response> {
   const durableObjectId = env.SECRET_VAULT.idFromName(uuid);
   const stub = env.SECRET_VAULT.get(durableObjectId);
   const response = await stub.fetch('https://secret-vault.internal/get_public_state', {
@@ -413,14 +420,16 @@ async function channelExists(env: Env, uuid: string): Promise<boolean> {
     body: JSON.stringify({}),
   });
 
-  if (response.ok) {
-    return true;
+  if (!response.ok) {
+    return response.status === 404
+      ? errorResponse('NOT_FOUND', 404)
+      : errorResponse('INTERNAL_ERROR', 500);
   }
-  if (response.status === 404) {
-    return false;
-  }
-
-  throw new Error(`load public state failed with status ${response.status}`);
+  const expiry = channelExpiry(response);
+  if (Date.now() >= expiry) return errorResponse('NOT_FOUND', 404);
+  const status = await response.json();
+  if (isPq1(status)) return errorResponse('CRYPTO_SUITE_MISMATCH', 409);
+  return expiry;
 }
 
 export async function handleFileUploadInitiate(request: Request, env: Env): Promise<Response> {
@@ -448,13 +457,8 @@ export async function handleFileUploadInitiate(request: Request, env: Env): Prom
   ) {
     return errorResponse('BAD_REQUEST', 400);
   }
-  try {
-    if (!(await channelExists(env, parsed.data.channelUuid))) {
-      return errorResponse('NOT_FOUND', 404);
-    }
-  } catch {
-    return errorResponse('INTERNAL_ERROR', 500);
-  }
+  const expiresAt = await uploadAccess(env, parsed.data.channelUuid);
+  if (typeof expiresAt !== 'number') return expiresAt;
 
   const now = Date.now() as UnixMs;
   const callerKey = await computeCallerKey(
@@ -479,9 +483,10 @@ export async function handleFileUploadInitiate(request: Request, env: Env): Prom
     chunkCount: parsed.data.chunkCount,
     totalCiphertextBytes: parsed.data.totalCiphertextBytes,
     issuedAt: now,
-    expiresAt: (Number(now) + FILE_UPLOAD_TTL_MS) as UnixMs,
+    expiresAt: Math.min(expiresAt, Number(now) + FILE_UPLOAD_TTL_MS) as UnixMs,
   });
 
+  if (Date.now() >= expiresAt) return errorResponse('NOT_FOUND', 404);
   return jsonResponse(
     makeFileUploadResponse(uploadId, parsed.data.chunkCount, request.url, parsed.data.channelUuid),
     200
@@ -504,9 +509,11 @@ export async function handleFileChunkUpload(
     return errorResponse('BAD_REQUEST', 400);
   }
 
-  if (Number(uploadSession.expiresAt) < Date.now()) {
-    return errorResponse('BAD_REQUEST', 400);
-  }
+  const access = await uploadAccess(env, uploadSession.channelUuid);
+  if (access instanceof Response && access.status === 404) return access;
+  if (Number(uploadSession.expiresAt) <= Date.now()) return errorResponse('BAD_REQUEST', 400);
+  if (typeof access !== 'number') return access;
+  const expiresAt = Math.min(access, uploadSession.expiresAt);
 
   if (!Number.isInteger(index) || index < 0 || index >= uploadSession.chunkCount) {
     return errorResponse('BAD_REQUEST', 400);
@@ -539,6 +546,7 @@ export async function handleFileChunkUpload(
   }
 
   const storageKey = buildMultipartChunkStorageKey(uuid, uploadId as Base64Url, index);
+  if (Date.now() >= expiresAt) return errorResponse('NOT_FOUND', 404);
   const uploadedObject = await env.FILE_BUCKET.put(storageKey, chunkBody, {
     httpMetadata: {
       contentType: 'application/octet-stream',
@@ -547,10 +555,11 @@ export async function handleFileChunkUpload(
       channelUuid: uuid,
       uploadId,
       chunkIndex: String(index),
-      expiresAt: String(uploadSession.expiresAt),
+      expiresAt: String(expiresAt),
     },
   });
 
+  if (Date.now() >= expiresAt) return errorResponse('NOT_FOUND', 404);
   const headers = buildHeaders();
   headers.set('ETag', uploadedObject.etag);
   return new Response(null, { status: 200, headers });
@@ -576,9 +585,11 @@ export async function handleFileUploadComplete(request: Request, env: Env): Prom
   if (!uploadSession) {
     return errorResponse('BAD_REQUEST', 400);
   }
-  if (Number(uploadSession.expiresAt) < Date.now()) {
-    return errorResponse('BAD_REQUEST', 400);
-  }
+  const access = await uploadAccess(env, uploadSession.channelUuid);
+  if (access instanceof Response && access.status === 404) return access;
+  if (Number(uploadSession.expiresAt) <= Date.now()) return errorResponse('BAD_REQUEST', 400);
+  if (typeof access !== 'number') return access;
+  const expiresAt = Math.min(access, uploadSession.expiresAt);
 
   const policy = resolveFilePolicy(env);
   if (parsed.data.chunkSizeBytes !== policy.chunkSizeBytes) {
@@ -623,7 +634,7 @@ export async function handleFileUploadComplete(request: Request, env: Env): Prom
   const markerContext: MultipartCompletionMarkerContext = {
     channelUuid: uploadSession.channelUuid,
     uploadId: parsed.data.uploadId,
-    uploadExpiresAt: Number(uploadSession.expiresAt),
+    uploadExpiresAt: expiresAt,
     requestFingerprint: await createMultipartCompletionFingerprint(parsed.data),
   };
   const markerAcquisition = await acquireMultipartCompletionMarker(
@@ -674,6 +685,7 @@ export async function handleFileUploadComplete(request: Request, env: Env): Prom
       });
     }
 
+    if (Date.now() >= expiresAt) return errorResponse('NOT_FOUND', 404);
     return jsonResponse(
       makeFileCompleteResponse(buildMultipartFileRef(uploadSession, parsed.data, finalizedChunks)),
       200
@@ -749,7 +761,9 @@ export async function handleFileUploadComplete(request: Request, env: Env): Prom
         );
       }
 
-      await env.FILE_BUCKET.put(chunk.storageKey, await sourceObject.arrayBuffer(), {
+      const bytes = await sourceObject.arrayBuffer();
+      if (Date.now() >= expiresAt) return errorResponse('NOT_FOUND', 404);
+      await env.FILE_BUCKET.put(chunk.storageKey, bytes, {
         httpMetadata: {
           contentType: 'application/octet-stream',
         },
@@ -757,11 +771,12 @@ export async function handleFileUploadComplete(request: Request, env: Env): Prom
           channelUuid: uploadSession.channelUuid,
           uploadId: parsed.data.uploadId,
           chunkIndex: String(chunk.index),
-          expiresAt: String(uploadSession.expiresAt),
+          expiresAt: String(expiresAt),
         },
       });
     }
 
+    if (Date.now() >= expiresAt) return errorResponse('NOT_FOUND', 404);
     const completedMarker = await transitionMultipartCompletionMarker(
       env.FILE_BUCKET,
       completionMarkerKey,
@@ -790,6 +805,7 @@ export async function handleFileUploadComplete(request: Request, env: Env): Prom
     throw error;
   }
 
+  if (Date.now() >= expiresAt) return errorResponse('NOT_FOUND', 404);
   return jsonResponse(
     makeFileCompleteResponse(buildMultipartFileRef(uploadSession, parsed.data, resolvedChunks)),
     200
@@ -818,12 +834,16 @@ export async function handleFileFetch(env: Env, uuid: string): Promise<Response>
             storageKey: chunk.storageKey,
             ciphertextHash: chunk.ciphertextHash,
             issuedAt: now,
-            expiresAt: (Number(now) + FILE_DOWNLOAD_TTL_MS) as UnixMs,
+            expiresAt: Math.min(
+              filePayload.data.expiresAt,
+              Number(now) + FILE_DOWNLOAD_TTL_MS
+            ) as UnixMs,
           }
         )}`,
       }))
     ),
   });
+  if (Date.now() >= filePayload.data.expiresAt) return errorResponse('NOT_FOUND', 404);
   return jsonResponse(response, 200);
 }
 
@@ -845,7 +865,7 @@ export async function handleFileDownload(
     !downloadSession ||
     downloadSession.channelUuid !== uuid ||
     downloadSession.index !== index ||
-    Number(downloadSession.expiresAt) < Date.now()
+    Number(downloadSession.expiresAt) <= Date.now()
   ) {
     return errorResponse('NOT_FOUND', 404);
   }
@@ -868,7 +888,7 @@ export async function handleFileDownload(
   }
 
   const object = await env.FILE_BUCKET.get(currentChunk.storageKey);
-  if (!object) {
+  if (!object || Date.now() >= Math.min(filePayload.data.expiresAt, downloadSession.expiresAt)) {
     return errorResponse('NOT_FOUND', 404);
   }
 

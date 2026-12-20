@@ -235,9 +235,11 @@ describe('backend worker routing — file upload and fetch routes', () => {
     expect(downloadResponse.status).toBe(200);
     expect(await downloadResponse.text()).toBe(chunk0Body);
 
-    expect(calls).toHaveLength(3);
-    expect(calls[1]?.pathname).toBe('/get_file_payload');
-    expect(calls[2]?.pathname).toBe('/get_file_payload');
+    expect(calls.filter((call) => call.pathname === '/get_public_state')).toHaveLength(6);
+    expect(calls.slice(-2).map((call) => call.pathname)).toEqual([
+      '/get_file_payload',
+      '/get_file_payload',
+    ]);
   });
 
   it('rejects initiate requests that exceed deployment max file policy', async () => {
