@@ -114,6 +114,7 @@ export interface StoredTerminalTombstone {
   uuid: string;
   reason: 'deleted' | 'expired';
   finalizedAt: UnixMs;
+  pendingChunks?: string[];
 }
 
 export interface NonceIndexRecord {

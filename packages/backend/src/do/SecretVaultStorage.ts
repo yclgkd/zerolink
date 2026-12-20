@@ -1,7 +1,6 @@
 import { CHANNEL_STATE, CRYPTO_SUITE, WS_CLOSE_CHANNEL_GONE } from '@zerolink/shared';
 import { ActiveChannelSchema } from '@zerolink/shared/pq1';
 import { asUnixMs } from '../crypto/bytes.ts';
-import { deleteMultipartChunks } from '../file-storage.ts';
 import { isPq1 } from '../request-body.ts';
 import { deploymentPolicy } from '../worker-policy.ts';
 import { type NonceAlarmState, reconcileNonceAlarmState } from './SecretVaultNonces.ts';
@@ -81,6 +80,7 @@ export async function limitExpiry(vc: VaultContext, record: VaultRecord, expires
 }
 
 async function readBoundRecord(vc: VaultContext, now: number) {
+  if (await vc.ctx.storage.get(TERMINAL_TOMBSTONE_KEY)) return undefined;
   const record = await vc.ctx.storage.get<VaultRecord>(CHANNEL_RECORD_KEY);
   if (!record || shouldPurgeRecord(record, now)) return record;
   const expiresAt = await limitExpiry(vc, record, record.expiresAt);
@@ -192,13 +192,36 @@ export async function finalizeTerminalState(
   finalizedAt = asUnixMs(Date.now()),
   fileRef?: VaultRecord['fileRef']
 ): Promise<void> {
-  await deleteMultipartChunks(vc.env.FILE_BUCKET, fileRef);
-  await purgeChannelStorage(vc);
-  await vc.ctx.storage.put(TERMINAL_TOMBSTONE_KEY, {
+  const pendingChunks =
+    fileRef?.chunks.map((c) => c.storageKey).filter((key) => key.startsWith(`files/${uuid}/`)) ??
+    [];
+  const terminal: StoredTerminalTombstone = {
     uuid,
     reason,
     finalizedAt,
-  } satisfies StoredTerminalTombstone);
+    ...(pendingChunks.length ? { pendingChunks } : {}),
+  };
+  // Make the terminal decision durable before attempting external I/O.
+  await vc.ctx.storage.put(TERMINAL_TOMBSTONE_KEY, terminal);
+  await finishPurge(vc, terminal);
+}
+
+async function finishPurge(vc: VaultContext, terminal: StoredTerminalTombstone) {
+  const { pendingChunks, ...tombstone } = terminal;
+  if (pendingChunks) await vc.ctx.storage.setAlarm(Date.now() + 60_000);
+  await purgeChannelStorage(vc);
+  if (pendingChunks) {
+    try {
+      if (!vc.env.FILE_BUCKET) throw new Error('missing bucket');
+      await vc.env.FILE_BUCKET.delete(pendingChunks);
+    } catch {
+      // biome-ignore lint/suspicious/noConsole: aggregate retry status only
+      console.warn('[SecretVault] multipart_cleanup_pending', { count: pendingChunks.length });
+      return;
+    }
+    await vc.ctx.storage.put(TERMINAL_TOMBSTONE_KEY, tombstone);
+  }
+  await vc.ctx.storage.deleteAlarm();
 }
 
 export async function purgeExpiredRecord(
@@ -217,10 +240,7 @@ export async function purgeExpiredRecord(
 
 async function purgeChannelStorage(vc: VaultContext): Promise<void> {
   const keys = await listPurgeKeys(vc);
-  if (keys.length > 0) {
-    await vc.ctx.storage.delete(keys);
-  }
-  await vc.ctx.storage.deleteAlarm();
+  for (let i = 0; i < keys.length; i += 128) await vc.ctx.storage.delete(keys.slice(i, i + 128));
 }
 
 async function listPurgeKeys(vc: VaultContext): Promise<string[]> {
@@ -252,11 +272,10 @@ async function listKeysWithPrefix(vc: VaultContext, prefix: string): Promise<str
 // ---------------------------------------------------------------------------
 
 export async function scheduleNextAlarm(vc: VaultContext, now: number = Date.now()): Promise<void> {
+  const terminal = await vc.ctx.storage.get<StoredTerminalTombstone>(TERMINAL_TOMBSTONE_KEY);
+  if (terminal) return finishPurge(vc, terminal);
   const purgeResult = await purgeExpiredRecord(vc, now);
-  if (purgeResult.purged) {
-    await vc.ctx.storage.deleteAlarm();
-    return;
-  }
+  if (purgeResult.purged) return;
 
   const nonceAlarmState = await reconcileNonceAlarmState(vc.ctx.storage, now);
   logNonceAlarmState(nonceAlarmState);
