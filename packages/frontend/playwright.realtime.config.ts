@@ -22,7 +22,7 @@ export default defineConfig({
   // exercise the worker-managed websocket path directly. The dedicated env file
   // keeps RP_ORIGIN aligned with Wrangler local's route host rewrite.
   webServer: createPlaywrightWebServer(
-    `pnpm --filter @zerolink/frontend build:e2e && cd ../backend && pnpm exec wrangler dev --local --ip ${realtimeServerHost} --port ${realtimeServerPort} --persist-to .wrangler/state/e2e --env-file .env.e2e.realtime --log-level warn --show-interactive-dev-session=false`,
+    `pnpm --filter @zerolink/frontend build:e2e && cd ../backend && pnpm exec wrangler dev --local --var APP_ENV:test --ip ${realtimeServerHost} --port ${realtimeServerPort} --persist-to .wrangler/state/e2e --env-file .env.e2e.realtime --log-level warn --show-interactive-dev-session=false`,
     realtimeServerUrl,
     180_000,
     { reuseExistingServer: false }

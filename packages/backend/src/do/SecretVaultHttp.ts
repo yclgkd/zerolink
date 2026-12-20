@@ -244,6 +244,9 @@ export function mapError(error: unknown, context: ErrorLogContext): Response {
 
 export function mapStateTransitionError(error: StateTransitionError): Response {
   const statusByCode: Partial<Record<StateTransitionErrorCode, [string, number]>> = {
+    CRYPTO_POLICY_UNAVAILABLE: ['CRYPTO_POLICY_UNAVAILABLE', 503],
+    CRYPTO_CREATE_FORBIDDEN: ['CRYPTO_CREATE_FORBIDDEN', 403],
+    CRYPTO_SUITE_MISMATCH: ['CRYPTO_SUITE_MISMATCH', 409],
     RECORD_NOT_FOUND: ['NOT_FOUND', 404],
     CHALLENGE_INVALID: ['CHALLENGE_INVALID', 401],
     CHALLENGE_CONSUMED: ['CHALLENGE_CONSUMED', 409],
