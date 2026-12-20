@@ -529,7 +529,7 @@ export class SecretVault implements VaultContext {
     return runTransition(this, async () => {
       const current = await loadActiveRecord(this);
       const next = transition(new SecretVaultStateMachine(current));
-      await saveRecord(this, next);
+      await saveRecord(this, next, current);
       await scheduleNextAlarm(this);
       return next;
     });

@@ -1,7 +1,12 @@
-import { CHANNEL_STATE, CRYPTO_SUITE, WS_CLOSE_CHANNEL_GONE } from '@zerolink/shared';
+import {
+  type Base64Url,
+  CHANNEL_STATE,
+  CRYPTO_SUITE,
+  WS_CLOSE_CHANNEL_GONE,
+} from '@zerolink/shared';
 import { ActiveChannelSchema } from '@zerolink/shared/pq1';
 import { asUnixMs } from '../crypto/bytes.ts';
-import { isPq1 } from '../request-body.ts';
+import { isPq1, MAX_JSON_BODY_BYTES } from '../request-body.ts';
 import { deploymentPolicy } from '../worker-policy.ts';
 import { type NonceAlarmState, reconcileNonceAlarmState } from './SecretVaultNonces.ts';
 import type { VaultRecord } from './SecretVaultTypes.ts';
@@ -20,6 +25,47 @@ import {
 import { broadcastToWebSockets } from './SecretVaultWebSocket.ts';
 
 const LEGACY_LOCK_CHALLENGE_KEY_PREFIX = 'lock_challenge:' as const;
+
+// A padded 2 MiB payload exceeds a SQLite row once base64url encoded.
+// Keep the first part inline and the storage-only length out of signed data.
+const PART_CHARS = 1024 * 1024;
+type StoredRecord = VaultRecord & { ciphertextLength?: number };
+
+function overflowKeys(length: number) {
+  const keys: string[] = [];
+  for (let offset = PART_CHARS; offset < length; offset += PART_CHARS) {
+    keys.push(`ciphertext:${offset}`);
+  }
+  return keys;
+}
+
+async function restoreCiphertext(vc: VaultContext, stored: StoredRecord): Promise<VaultRecord> {
+  if (stored.ciphertextLength === undefined) return stored;
+  const { ciphertextLength, ...record } = stored;
+  const bundle = record.cipherBundle;
+  if (
+    !bundle ||
+    bundle.ciphertext.length !== PART_CHARS ||
+    !Number.isSafeInteger(ciphertextLength) ||
+    ciphertextLength <= PART_CHARS ||
+    ciphertextLength > MAX_JSON_BODY_BYTES
+  )
+    throw new StateTransitionError('CIPHER_BUNDLE_INVALID', 'invalid stored ciphertext length');
+  const keys = overflowKeys(ciphertextLength);
+  const parts = await vc.ctx.storage.get<string>(keys);
+  let ciphertext: string = bundle.ciphertext;
+  for (const key of keys) {
+    const part = parts.get(key);
+    if (
+      typeof part !== 'string' ||
+      part.length !== Math.min(PART_CHARS, ciphertextLength - ciphertext.length)
+    ) {
+      throw new StateTransitionError('CIPHER_BUNDLE_INVALID', 'incomplete stored ciphertext');
+    }
+    ciphertext += part;
+  }
+  return { ...record, cipherBundle: { ...bundle, ciphertext: ciphertext as Base64Url } };
+}
 
 // ---------------------------------------------------------------------------
 // Record load/save helpers
@@ -81,7 +127,7 @@ export async function limitExpiry(vc: VaultContext, record: VaultRecord, expires
 
 async function readBoundRecord(vc: VaultContext, now: number) {
   if (await vc.ctx.storage.get(TERMINAL_TOMBSTONE_KEY)) return undefined;
-  const record = await vc.ctx.storage.get<VaultRecord>(CHANNEL_RECORD_KEY);
+  const record = await vc.ctx.storage.get<StoredRecord>(CHANNEL_RECORD_KEY);
   if (!record || shouldPurgeRecord(record, now)) return record;
   const expiresAt = await limitExpiry(vc, record, record.expiresAt);
   if (expiresAt < record.expiresAt && expiresAt > now) {
@@ -98,9 +144,31 @@ export function checkLive(record: VaultRecord, now: number, challenge?: { expire
     throw new StateTransitionError('CHALLENGE_INVALID', 'challenge expired');
 }
 
-export async function saveRecord(vc: VaultContext, record: VaultRecord): Promise<void> {
+export async function saveRecord(
+  vc: VaultContext,
+  record: VaultRecord,
+  previous?: VaultRecord
+): Promise<void> {
   if (isPq1(record)) checkStoredSuite(record);
-  await vc.ctx.storage.put(CHANNEL_RECORD_KEY, record);
+  const bundle = record.cipherBundle;
+  const keys = overflowKeys(bundle?.ciphertext.length ?? 0);
+  const stale = overflowKeys(previous?.cipherBundle?.ciphertext.length ?? 0).slice(keys.length);
+  const { storage } = vc.ctx;
+  if (!keys.length && !stale.length) return storage.put(CHANNEL_RECORD_KEY, record);
+  const entries: Record<string, StoredRecord | string> = { [CHANNEL_RECORD_KEY]: record };
+  if (bundle && keys.length) {
+    const { ciphertext } = bundle;
+    entries[CHANNEL_RECORD_KEY] = {
+      ...record,
+      ciphertextLength: ciphertext.length,
+      cipherBundle: { ...bundle, ciphertext: ciphertext.slice(0, PART_CHARS) as Base64Url },
+    };
+    keys.forEach((key, i) => {
+      entries[key] = ciphertext.slice((i + 1) * PART_CHARS, (i + 2) * PART_CHARS);
+    });
+  }
+  // Issue both writes without an intervening await so the DO commits them atomically.
+  await Promise.all([storage.put(entries), stale.length ? storage.delete(stale) : undefined]);
 }
 
 /**
@@ -112,8 +180,12 @@ export async function tryLoadActiveRecord(
   now?: number,
   allowPlaceholder = false
 ): Promise<VaultRecord | undefined> {
-  const record = await readBoundRecord(vc, now ?? Date.now());
-  if (!record) return undefined;
+  const stored = await readBoundRecord(vc, now ?? Date.now());
+  if (!stored) return undefined;
+  // Expiry and cleanup must still work even if a part is missing.
+  const record = shouldPurgeRecord(stored, now ?? Date.now())
+    ? stored
+    : await restoreCiphertext(vc, stored);
   const currentTime = now ?? Date.now();
   if (shouldPurgeRecord(record, currentTime)) {
     await finalizeTerminalRecord(vc, record, currentTime);
@@ -252,6 +324,7 @@ async function listPurgeKeys(vc: VaultContext): Promise<string[]> {
 
   return [
     CHANNEL_RECORD_KEY,
+    ...overflowKeys(MAX_JSON_BODY_BYTES),
     RSA_DEADLINE_KEY,
     CREATION_CHALLENGE_KEY,
     LOCK_CHALLENGE_KEY,
