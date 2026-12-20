@@ -3,6 +3,7 @@ import { ActiveChannelSchema } from '@zerolink/shared/pq1';
 import { asUnixMs } from '../crypto/bytes.ts';
 import { deleteMultipartChunks } from '../file-storage.ts';
 import { isPq1 } from '../request-body.ts';
+import { deploymentPolicy } from '../worker-policy.ts';
 import { type NonceAlarmState, reconcileNonceAlarmState } from './SecretVaultNonces.ts';
 import type { VaultRecord } from './SecretVaultTypes.ts';
 import {
@@ -59,12 +60,42 @@ function checkStoredSuite(record: VaultRecord) {
   throw new StateTransitionError('CRYPTO_SUITE_MISMATCH', 'invalid stored suite');
 }
 
-export async function loadRecord(vc: VaultContext): Promise<VaultRecord> {
-  const record = await vc.ctx.storage.get<VaultRecord>(CHANNEL_RECORD_KEY);
-  if (!record) {
-    throw new StateTransitionError('RECORD_NOT_FOUND', 'channel record not initialized');
+const RSA_DEADLINE_KEY = 'rsa_sunset_at';
+
+// Pin the earliest verified official deadline outside the signed channel data.
+export async function limitExpiry(vc: VaultContext, record: VaultRecord, expiresAt: number) {
+  if (isPq1(record)) return asUnixMs(expiresAt);
+  const policy = deploymentPolicy(vc.env);
+  const pinned = await vc.ctx.storage.get<number>(RSA_DEADLINE_KEY);
+  if (!policy && pinned === undefined) {
+    throw new StateTransitionError('CRYPTO_POLICY_UNAVAILABLE', 'missing release policy');
   }
-  return record;
+  const configured = policy?.RSA_SUNSET_AT;
+  if (
+    policy?.deployment === 'official' &&
+    (pinned === undefined || policy.RSA_SUNSET_AT < pinned)
+  ) {
+    await vc.ctx.storage.put(RSA_DEADLINE_KEY, policy.RSA_SUNSET_AT);
+  }
+  return asUnixMs(Math.min(expiresAt, configured ?? Infinity, pinned ?? Infinity));
+}
+
+async function readBoundRecord(vc: VaultContext, now: number) {
+  const record = await vc.ctx.storage.get<VaultRecord>(CHANNEL_RECORD_KEY);
+  if (!record || shouldPurgeRecord(record, now)) return record;
+  const expiresAt = await limitExpiry(vc, record, record.expiresAt);
+  if (expiresAt < record.expiresAt && expiresAt > now) {
+    const alarm = await vc.ctx.storage.getAlarm();
+    if (alarm === null || alarm > expiresAt) await vc.ctx.storage.setAlarm(expiresAt);
+  }
+  return { ...record, expiresAt };
+}
+
+export function checkLive(record: VaultRecord, now: number, challenge?: { expiresAt: number }) {
+  if (record.expiresAt <= now)
+    throw new StateTransitionError('RECORD_NOT_FOUND', 'channel expired');
+  if (challenge && challenge.expiresAt <= now)
+    throw new StateTransitionError('CHALLENGE_INVALID', 'challenge expired');
 }
 
 export async function saveRecord(vc: VaultContext, record: VaultRecord): Promise<void> {
@@ -78,20 +109,18 @@ export async function saveRecord(vc: VaultContext, record: VaultRecord): Promise
  */
 export async function tryLoadActiveRecord(
   vc: VaultContext,
-  now: number = Date.now()
+  now?: number,
+  allowPlaceholder = false
 ): Promise<VaultRecord | undefined> {
-  const record = await vc.ctx.storage.get<VaultRecord>(CHANNEL_RECORD_KEY);
-  if (!record) {
+  const record = await readBoundRecord(vc, now ?? Date.now());
+  if (!record) return undefined;
+  const currentTime = now ?? Date.now();
+  if (shouldPurgeRecord(record, currentTime)) {
+    await finalizeTerminalRecord(vc, record, currentTime);
     return undefined;
   }
-
-  if (!shouldPurgeRecord(record, now)) {
-    checkStoredSuite(record);
-    return record.lockKey === '' ? undefined : record;
-  }
-
-  await finalizeTerminalRecord(vc, record, now);
-  return undefined;
+  checkStoredSuite(record);
+  return !allowPlaceholder && record.lockKey === '' ? undefined : record;
 }
 
 export function assertSuite(record: VaultRecord, pq1: boolean) {
@@ -101,19 +130,12 @@ export function assertSuite(record: VaultRecord, pq1: boolean) {
 
 export async function loadActiveRecord(
   vc: VaultContext,
-  now: number = Date.now(),
+  now?: number,
   allowPlaceholder = false
 ): Promise<VaultRecord> {
-  const record = await loadRecord(vc);
-  if (!allowPlaceholder && record.lockKey === '')
-    throw new StateTransitionError('RECORD_NOT_FOUND', 'creation pending');
-  if (!shouldPurgeRecord(record, now)) {
-    checkStoredSuite(record);
-    return record;
-  }
-
-  await finalizeTerminalRecord(vc, record, now);
-  throw new StateTransitionError('RECORD_NOT_FOUND', 'channel record not initialized');
+  const record = await tryLoadActiveRecord(vc, now, allowPlaceholder);
+  if (!record) throw new StateTransitionError('RECORD_NOT_FOUND', 'channel record not initialized');
+  return record;
 }
 
 // ---------------------------------------------------------------------------
@@ -158,6 +180,8 @@ export async function finalizeTerminalRecord(
       : record.state === CHANNEL_STATE.EXPIRED || expiresAt === null || expiresAt <= now
         ? 'expired'
         : 'deleted';
+  broadcastToWebSockets(vc.ctx, { type: 'channel_closed', reason });
+  closeAllWebSockets(vc.ctx, reason);
   await finalizeTerminalState(vc, record.uuid, reason, asUnixMs(now), record.fileRef);
 }
 
@@ -181,16 +205,13 @@ export async function purgeExpiredRecord(
   vc: VaultContext,
   now: number
 ): Promise<{ purged: true } | { purged: false; record: VaultRecord | undefined }> {
-  const record = await vc.ctx.storage.get<VaultRecord>(CHANNEL_RECORD_KEY);
+  const record = await readBoundRecord(vc, now);
   if (!record || !shouldPurgeRecord(record, now)) {
     return { purged: false, record };
   }
 
   await finalizeTerminalRecord(vc, record, now);
 
-  // Broadcast channel_closed to any connected clients
-  broadcastToWebSockets(vc.ctx, { type: 'channel_closed', reason: 'expired' });
-  closeAllWebSockets(vc.ctx, 'expired');
   return { purged: true };
 }
 
@@ -211,6 +232,7 @@ async function listPurgeKeys(vc: VaultContext): Promise<string[]> {
 
   return [
     CHANNEL_RECORD_KEY,
+    RSA_DEADLINE_KEY,
     CREATION_CHALLENGE_KEY,
     LOCK_CHALLENGE_KEY,
     COMPOUND_CHALLENGE_KEY,

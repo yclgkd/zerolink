@@ -54,8 +54,10 @@ import { buildRateLimitSubject, enforceRateLimit } from './SecretVaultRateLimit.
 import { SecretVaultStateMachine } from './SecretVaultStateMachine.ts';
 import {
   assertSuite,
+  checkLive,
   closeAllWebSockets,
   finalizeTerminalState,
+  limitExpiry,
   loadActiveRecord,
   saveRecord,
   scheduleNextAlarm,
@@ -76,6 +78,7 @@ import { broadcastToWebSockets, buildStateChangedMessage } from './SecretVaultWe
 
 interface BeginRequestContext {
   pq1?: boolean;
+  clock?: () => number;
   callerKey: Base64Url | undefined;
 }
 
@@ -258,7 +261,7 @@ export async function beginCompoundChallengeInternal(
   commitCookieSignal?: CommitCookieSignal;
 }> {
   return vc.ctx.blockConcurrencyWhile(async () => {
-    const record = await loadActiveRecord(vc, now);
+    const record = await loadActiveRecord(vc, context.clock ? undefined : now);
     assertSuite(record, context.pq1 === true);
     assertUuidMatch(record.uuid, uuid);
 
@@ -268,7 +271,10 @@ export async function beginCompoundChallengeInternal(
       existingChallenge &&
       existingChallenge.consumedAt === undefined &&
       existingChallenge.expiresAt > now
-        ? existingChallenge
+        ? {
+            ...existingChallenge,
+            expiresAt: asUnixMs(Math.min(existingChallenge.expiresAt, record.expiresAt)),
+          }
         : null;
     let challenge = activeChallenge;
 
@@ -289,7 +295,7 @@ export async function beginCompoundChallengeInternal(
       );
       const seed = encodeBase64Url(cryptoApi.getRandomValues(new Uint8Array(CHALLENGE_BYTES)));
       const issuedAt = asUnixMs(now);
-      const expiresAt = asUnixMs(now + CHALLENGE_TTL_MS);
+      const expiresAt = asUnixMs(Math.min(now + CHALLENGE_TTL_MS, record.expiresAt));
       challenge = context.callerKey
         ? {
             id,
@@ -350,6 +356,7 @@ export async function beginCompoundChallengeInternal(
       context.callerKey
     );
 
+    checkLive(record, context.clock?.() ?? now, challenge);
     return {
       response,
       ...(commitCookieSignal ? { commitCookieSignal } : {}),
@@ -364,7 +371,7 @@ export async function commitCompoundInternal(
   context: CommitRequestContext = { callerKey: undefined, commitToken: undefined }
 ): Promise<{ commitCookieSignal?: CommitCookieSignal }> {
   await vc.ctx.blockConcurrencyWhile(async () => {
-    const record = await loadActiveRecord(vc, now);
+    const record = await loadActiveRecord(vc, context.clock ? undefined : now);
     assertSuite(record, isPq1(params));
     const previousFileRef = record.fileRef;
     assertUuidMatch(record.uuid, params.uuid);
@@ -555,6 +562,7 @@ export async function commitCompoundInternal(
       updateDeliveryProof = buildUpdateDeliveryProof(intent, params);
     }
 
+    checkLive(record, context.clock?.() ?? now, challenge);
     if (intent.op === 'delete') {
       new SecretVaultStateMachine(record).commitDelete();
       await finalizeTerminalState(vc, record.uuid, 'deleted', asUnixMs(now), record.fileRef);
@@ -571,8 +579,14 @@ export async function commitCompoundInternal(
       );
     }
 
-    const deliveryExpiresAt =
-      intent.expireAt !== null ? intent.expireAt : asUnixMs(record.createdAt + record.ttl);
+    const deliveryExpiresAt = await limitExpiry(
+      vc,
+      record,
+      intent.expireAt ?? record.createdAt + record.ttl
+    );
+    checkLive(record, context.clock?.() ?? now, challenge);
+    if (deliveryExpiresAt <= (context.clock?.() ?? now))
+      throw new StateTransitionError('TIMESTAMP_OUT_OF_RANGE', 'delivery already expired');
 
     const nextRecord = new SecretVaultStateMachine(record).commitDelivery({
       ...('cipherBundle' in intent && intent.cipherBundle
@@ -613,6 +627,8 @@ export async function commitCompoundInternal(
             },
           };
 
+    checkLive(record, context.clock?.() ?? now, challenge);
+    checkLive(updatedRecord, context.clock?.() ?? now);
     await saveRecord(vc, updatedRecord);
 
     if (shouldDeletePreviousFileRef(previousFileRef, updatedRecord.fileRef)) {
@@ -624,9 +640,10 @@ export async function commitCompoundInternal(
       });
     }
 
-    await scheduleNextAlarm(vc, now);
+    await scheduleNextAlarm(vc, context.clock?.() ?? now);
 
     // Broadcast DELIVERED state to connected clients (e.g., receiver's SharePage)
+    checkLive(updatedRecord, context.clock?.() ?? now);
     broadcastToWebSockets(vc.ctx, buildStateChangedMessage(updatedRecord));
   });
 

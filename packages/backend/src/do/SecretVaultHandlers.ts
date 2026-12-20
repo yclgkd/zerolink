@@ -105,6 +105,7 @@ export async function handleLockBegin(vc: VaultContext, request: Request): Promi
 
   try {
     const result = await beginLockChallengeInternal(vc, parsed.data.uuid, Date.now(), {
+      clock: Date.now,
       callerKey: getCallerKeyFromRequest(request),
       pq1: isPq1(body),
     });
@@ -141,6 +142,7 @@ export async function handleLockCommit(vc: VaultContext, request: Request): Prom
   try {
     // LockCommitRequest is structurally compatible with CommitLockChallengeParams
     const result = await commitLockChallengeInternal(vc, parsed.data, Date.now(), {
+      clock: Date.now,
       callerKey: getCallerKeyFromRequest(request),
       commitToken: getCommitTokenFromRequest(request),
     });
@@ -170,6 +172,7 @@ export async function handleCompoundBegin(vc: VaultContext, request: Request): P
   try {
     const result = await beginCompoundChallengeInternal(vc, parsed.data.uuid, Date.now(), {
       pq1: isPq1(body),
+      clock: Date.now,
       callerKey: getCallerKeyFromRequest(request),
     });
     return withCommitCookieSignal(
@@ -197,6 +200,7 @@ export async function handleCompoundCommit(vc: VaultContext, request: Request): 
   if (!parsed) return jsonError('BAD_REQUEST', 400);
   try {
     const result = await commitCompoundInternal(vc, parsed, Date.now(), {
+      clock: Date.now,
       callerKey: getCallerKeyFromRequest(request),
       commitToken: getCommitTokenFromRequest(request),
     });

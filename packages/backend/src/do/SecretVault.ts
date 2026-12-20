@@ -45,6 +45,7 @@ import { beginLockChallengeInternal, commitLockChallengeInternal } from './Secre
 import { SecretVaultStateMachine } from './SecretVaultStateMachine.ts';
 import {
   assertSuite,
+  checkLive,
   finalizeTerminalRecord,
   finalizeTerminalState,
   loadActiveRecord,
@@ -135,6 +136,12 @@ export class SecretVault implements VaultContext {
     }
     if (!env.COMMIT_TOKEN_SECRET || typeof env.COMMIT_TOKEN_SECRET !== 'string') {
       throw new Error('COMMIT_TOKEN_SECRET environment variable is missing or empty');
+    }
+    if (ctx.getWebSockets().length > 0) {
+      // Reconcile hibernating connections when deployment policy changes.
+      void ctx.blockConcurrencyWhile(async () => {
+        await scheduleNextAlarm(this);
+      });
     }
   }
 
@@ -444,6 +451,7 @@ export class SecretVault implements VaultContext {
       };
 
       await checkPolicy();
+      checkLive(record, Date.now());
       await saveRecord(this, updatedRecord);
       if (params.adminMode !== 'webauthn') await this.ctx.storage.delete(CREATION_CHALLENGE_KEY);
       await scheduleNextAlarm(this);
