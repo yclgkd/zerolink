@@ -161,12 +161,15 @@ async function validateCipherBundle(
   }
 }
 
-async function validateMultipartFileRef(vc: VaultContext, intent: UpdateIntent): Promise<void> {
+async function validateMultipartFileRef(
+  vc: VaultContext,
+  intent: UpdateIntent | Pq1UpdateIntent
+): Promise<void> {
   if (!vc.env.FILE_BUCKET) {
     throw new StateTransitionError('CIPHER_BUNDLE_INVALID', 'multipart file storage unavailable');
   }
 
-  if (!intent.fileRef) {
+  if (!('fileRef' in intent) || !intent.fileRef) {
     throw new StateTransitionError(
       'CIPHER_BUNDLE_INVALID',
       'fileRef is required for multipart updates'
@@ -188,7 +191,12 @@ async function validateMultipartFileRef(vc: VaultContext, intent: UpdateIntent):
   }
 
   try {
-    await assertMultipartChunksExist(vc.env.FILE_BUCKET, intent.fileRef);
+    await assertMultipartChunksExist(
+      vc.env.FILE_BUCKET,
+      intent.fileRef,
+      intent.uuid,
+      vc.env.COMMIT_TOKEN_SECRET
+    );
   } catch (error) {
     throw new StateTransitionError(
       'CIPHER_BUNDLE_INVALID',
@@ -472,9 +480,7 @@ export async function commitCompoundInternal(
         );
       }
 
-      if (isPq1(intent) && intent.payloadKind === 'file')
-        throw new StateTransitionError('CIPHER_BUNDLE_INVALID', 'pq1 file uploads unavailable');
-      if ('fileRef' in intent && intent.fileRef && !isPq1(intent)) {
+      if ('fileRef' in intent && intent.fileRef) {
         await validateMultipartFileRef(vc, intent);
       } else {
         await validateCipherBundle(intent, receiverFingerprint(record.receiver));
@@ -592,9 +598,7 @@ export async function commitCompoundInternal(
       ...('cipherBundle' in intent && intent.cipherBundle
         ? { cipherBundle: intent.cipherBundle }
         : {}),
-      ...('fileRef' in intent && intent.fileRef && !isPq1(intent)
-        ? { fileRef: intent.fileRef }
-        : {}),
+      ...('fileRef' in intent && intent.fileRef ? { fileRef: intent.fileRef } : {}),
       ...(updateDeliveryProof ? { updateDeliveryProof } : {}),
       deliveredAt: intent.timestamp,
       expiresAt: deliveryExpiresAt,

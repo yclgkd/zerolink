@@ -1,7 +1,6 @@
 import type {
   Base64Url,
   FileUploadCompleteRequest,
-  FileUploadCompleteResponse,
   FileUploadInitiateResponse,
   HexString,
   MultipartFileRef,
@@ -9,6 +8,8 @@ import type {
   UnixMs,
   UUID,
 } from '@zerolink/shared';
+import { type CRYPTO_SUITE, computeIntentHash } from '@zerolink/shared';
+import { type Pq1FileCompleteSchema, Pq1FileRefSchema } from '@zerolink/shared/pq1';
 import {
   constantTimeEqual,
   decodeBase64Url,
@@ -16,8 +17,15 @@ import {
   getCryptoApi,
   toArrayBufferBytes,
 } from './crypto/bytes.ts';
+import { isPq1 } from './request-body.ts';
+
+export type StoredFileRef = MultipartFileRef | ReturnType<typeof Pq1FileRefSchema.parse>;
+export type CompleteRequest =
+  | FileUploadCompleteRequest
+  | ReturnType<typeof Pq1FileCompleteSchema.parse>;
 
 export interface FileUploadSession {
+  cryptoSuite?: typeof CRYPTO_SUITE.PQ1;
   v: '1';
   channelUuid: UUID;
   chunkCount: number;
@@ -27,6 +35,7 @@ export interface FileUploadSession {
 }
 
 export interface FileDownloadSession {
+  cryptoSuite?: typeof CRYPTO_SUITE.PQ1;
   v: '1' | '2';
   channelUuid: UUID;
   version?: number;
@@ -75,6 +84,8 @@ const HEX_64_REGEX = /^[a-f0-9]{64}$/u;
 function serializeFileUploadSession(session: FileUploadSession): string {
   return JSON.stringify({
     v: session.v,
+    cryptoSuite: session.cryptoSuite,
+    nonce: session.cryptoSuite ? crypto.randomUUID() : undefined,
     channelUuid: session.channelUuid,
     chunkCount: session.chunkCount,
     totalCiphertextBytes: session.totalCiphertextBytes,
@@ -86,6 +97,7 @@ function serializeFileUploadSession(session: FileUploadSession): string {
 function serializeFileDownloadSession(session: FileDownloadSession): string {
   return JSON.stringify({
     v: session.v,
+    cryptoSuite: session.cryptoSuite,
     channelUuid: session.channelUuid,
     version: session.version,
     index: session.index,
@@ -102,6 +114,7 @@ function parseFileUploadSession(value: unknown): FileUploadSession | null {
   }
 
   const record = value as SerializedFileUploadSessionRecord;
+  if ('cryptoSuite' in record && !isPq1(record)) return null;
   const v = record.v;
   const channelUuid = record.channelUuid;
   const chunkCount = record.chunkCount;
@@ -131,6 +144,7 @@ function parseFileUploadSession(value: unknown): FileUploadSession | null {
 
   return {
     v: '1',
+    ...(isPq1(record) ? { cryptoSuite: record.cryptoSuite } : {}),
     channelUuid: channelUuid as UUID,
     chunkCount: chunkCount as number,
     totalCiphertextBytes: totalCiphertextBytes as number,
@@ -145,6 +159,7 @@ function parseFileDownloadSession(value: unknown): FileDownloadSession | null {
   }
 
   const record = value as SerializedFileDownloadSessionRecord;
+  if ('cryptoSuite' in record && !isPq1(record)) return null;
   const v = record.v;
   const channelUuid = record.channelUuid;
   const version = record.version;
@@ -186,6 +201,7 @@ function parseFileDownloadSession(value: unknown): FileDownloadSession | null {
 
     return {
       v: '2',
+      ...(isPq1(record) ? { cryptoSuite: record.cryptoSuite } : {}),
       channelUuid: channelUuid as UUID,
       version,
       index,
@@ -198,6 +214,7 @@ function parseFileDownloadSession(value: unknown): FileDownloadSession | null {
 
   return {
     v: '1',
+    ...(isPq1(record) ? { cryptoSuite: record.cryptoSuite } : {}),
     channelUuid: channelUuid as UUID,
     index,
     storageKey,
@@ -338,31 +355,64 @@ export async function parseFileDownloadToken(
 
 export function buildMultipartFileRef(
   fileUpload: Pick<FileUploadSession, 'channelUuid' | 'chunkCount' | 'totalCiphertextBytes'>,
-  request: FileUploadCompleteRequest,
+  request: CompleteRequest,
   chunkResults: MultipartChunkUploadResult[]
-): MultipartFileRef {
-  return {
+): StoredFileRef {
+  const fields = {
     storageBackend: 'r2',
     chunkSizeBytes: request.chunkSizeBytes,
     chunkCount: fileUpload.chunkCount,
     totalPlaintextBytes: request.totalPlaintextBytes,
     totalCiphertextBytes: fileUpload.totalCiphertextBytes,
     baseIv: request.baseIv,
-    encContentKey: request.encContentKey,
+
     chunks: chunkResults.map<MultipartFileRefChunk>((chunk, index) => ({
       index,
       storageKey: chunk.storageKey,
       ciphertextBytes: chunk.ciphertextBytes,
       ciphertextHash: chunk.ciphertextHash,
     })),
-  };
+  } as const;
+  if (isPq1(request)) {
+    const { cryptoSuite, kemCiphertext, kdfSalt } = request;
+    return Pq1FileRefSchema.parse({ ...fields, cryptoSuite, kemCiphertext, kdfSalt });
+  }
+  return { ...fields, encContentKey: request.encContentKey };
 }
 
 export async function assertMultipartChunksExist(
   bucket: R2Bucket,
-  fileRef: MultipartFileRef
+  fileRef: StoredFileRef,
+  uuid: string,
+  secret: string
 ): Promise<void> {
+  const uploadId = fileRef.chunks[0]?.storageKey.split('/')[2] as Base64Url;
+  if (isPq1(fileRef)) {
+    const session = uploadId && (await parseFileUploadId(secret, uploadId));
+    if (
+      !session ||
+      !isPq1(session) ||
+      session.channelUuid !== uuid ||
+      session.expiresAt <= Date.now()
+    )
+      throw new Error('invalid upload session');
+    const marker = await bucket.head(buildMultipartUploadCompletionMarkerKey(uuid, uploadId));
+    const metadata = marker?.customMetadata as
+      | { completionState?: string; fileRefHash?: string }
+      | undefined;
+    if (
+      metadata?.completionState !== 'completed' ||
+      metadata.fileRefHash !== (await computeIntentHash(fileRef))
+    )
+      throw new Error('unconfirmed file reference');
+  }
   for (const chunk of fileRef.chunks) {
+    if (
+      !chunk.storageKey.startsWith(`files/${uuid}/`) ||
+      (isPq1(fileRef) &&
+        chunk.storageKey !== buildMultipartFinalStorageKey(uuid, uploadId, chunk.index))
+    )
+      throw new Error('invalid object ownership');
     const object = await bucket.head(chunk.storageKey);
     if (!object) {
       throw new Error(`missing multipart chunk: ${chunk.storageKey}`);
@@ -375,7 +425,7 @@ export async function assertMultipartChunksExist(
 
 export async function deleteMultipartChunks(
   bucket: R2Bucket | undefined,
-  fileRef: MultipartFileRef | undefined
+  fileRef: StoredFileRef | undefined
 ): Promise<void> {
   if (!bucket || !fileRef || fileRef.chunks.length === 0) {
     return;
@@ -403,6 +453,6 @@ export function makeFileUploadResponse(
   };
 }
 
-export function makeFileCompleteResponse(fileRef: MultipartFileRef): FileUploadCompleteResponse {
-  return { ok: true, fileRef };
+export function makeFileCompleteResponse(fileRef: StoredFileRef) {
+  return { ok: true, fileRef, ...(isPq1(fileRef) ? { cryptoSuite: fileRef.cryptoSuite } : {}) };
 }

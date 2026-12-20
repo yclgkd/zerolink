@@ -5,7 +5,6 @@ import type {
   CryptoSuite,
   HexString,
   ManageIntent,
-  MultipartFileRef,
   ReceiverIdentity,
   RSAPublicKeyJWK,
   StoredUpdateDeliveryProof,
@@ -13,6 +12,7 @@ import type {
 } from '@zerolink/shared';
 import type { Pq1CipherBundleSchema, Pq1CompoundCommitSchema } from '@zerolink/shared/pq1';
 import type { CommitCookieSignal } from '../commitTokens.ts';
+import type { StoredFileRef } from '../file-storage.ts';
 import type { PolicyEnv } from '../worker-policy.ts';
 
 // ---------------------------------------------------------------------------
@@ -32,7 +32,8 @@ export interface SecretVaultEnv extends PolicyEnv {
   FILE_MULTIPART_SUPPORTED?: string;
 }
 
-export type VaultRecord = Omit<ChannelRecord, 'receiver' | 'cipherBundle'> & {
+export type VaultRecord = Omit<ChannelRecord, 'receiver' | 'cipherBundle' | 'fileRef'> & {
+  fileRef?: StoredFileRef;
   cipherBundle?: CommitDeliveryParams['cipherBundle'];
   cryptoSuite?: CryptoSuite;
   receiver?:
@@ -51,7 +52,7 @@ export interface CommitLockParams {
 
 export interface CommitDeliveryParams {
   cipherBundle?: CipherBundle | ReturnType<typeof Pq1CipherBundleSchema.parse>;
-  fileRef?: MultipartFileRef;
+  fileRef?: StoredFileRef;
   updateDeliveryProof?: StoredUpdateDeliveryProof;
   deliveredAt: UnixMs;
   expiresAt?: UnixMs;
