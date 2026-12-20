@@ -12,6 +12,7 @@ import {
   type StoredCredential,
 } from '@zerolink/shared';
 import { INTERNAL_CALLER_KEY_HEADER, INTERNAL_COMMIT_TOKEN_HEADER } from '../commitTokens.ts';
+import { isPq1 } from '../request-body.ts';
 import { beginCompoundChallengeInternal, commitCompoundInternal } from './SecretVaultCompound.ts';
 import { withCommitCookieSignal, withCommitCookieSignalFromError } from './SecretVaultCookies.ts';
 import {
@@ -249,6 +250,7 @@ export async function handleGetPublicState(vc: VaultContext): Promise<Response> 
     const body: Record<string, unknown> = {
       ok: true,
       state: record.state,
+      ...(isPq1(record) ? { cryptoSuite: record.cryptoSuite, version: record.version } : {}),
       adminMode: record.adminMode,
       securityProfile: record.securityProfile,
     };

@@ -26,7 +26,7 @@ import {
   parseFileDownloadToken,
   parseFileUploadId,
 } from './file-storage.ts';
-import { readJsonBody, readRequestBytesUpToLimit } from './request-body.ts';
+import { isPq1, readJsonBody, readRequestBytesUpToLimit } from './request-body.ts';
 import type { Env } from './worker.ts';
 
 const AES_GCM_TAG_BYTES = AES_GCM.TAG_LENGTH_BITS / 8;
@@ -429,6 +429,7 @@ export async function handleFileUploadInitiate(request: Request, env: Env): Prom
     return errorResponse('BAD_REQUEST', 400);
   }
 
+  if (isPq1(body)) return errorResponse('CRYPTO_SUITE_MISMATCH', 409);
   const parsed = FileUploadInitiateRequestSchema.safeParse(body);
   if (!parsed.success) {
     return errorResponse('BAD_REQUEST', 400);
@@ -565,6 +566,7 @@ export async function handleFileUploadComplete(request: Request, env: Env): Prom
     return errorResponse('BAD_REQUEST', 400);
   }
 
+  if (isPq1(body)) return errorResponse('CRYPTO_SUITE_MISMATCH', 409);
   const parsed = FileUploadCompleteRequestSchema.safeParse(body);
   if (!parsed.success) {
     return errorResponse('BAD_REQUEST', 400);

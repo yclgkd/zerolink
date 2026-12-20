@@ -46,6 +46,7 @@ import { assertUuidMatch } from './SecretVaultHttp.ts';
 import { buildRateLimitSubject, enforceRateLimit } from './SecretVaultRateLimit.ts';
 import { SecretVaultStateMachine } from './SecretVaultStateMachine.ts';
 import {
+  assertSuite,
   closeAllWebSockets,
   finalizeTerminalState,
   loadActiveRecord,
@@ -234,6 +235,7 @@ export async function beginCompoundChallengeInternal(
 }> {
   return vc.ctx.blockConcurrencyWhile(async () => {
     const record = await loadActiveRecord(vc, now);
+    assertSuite(record, false);
     assertUuidMatch(record.uuid, uuid);
 
     const existingChallenge =
@@ -337,6 +339,7 @@ export async function commitCompoundInternal(
 ): Promise<{ commitCookieSignal?: CommitCookieSignal }> {
   await vc.ctx.blockConcurrencyWhile(async () => {
     const record = await loadActiveRecord(vc, now);
+    assertSuite(record, false);
     const previousFileRef = record.fileRef;
     assertUuidMatch(record.uuid, params.uuid);
 

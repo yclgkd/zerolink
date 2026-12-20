@@ -8,7 +8,13 @@ import {
   LockCommitRequestSchema,
   SoftkeyCompoundCommitRequestSchema,
 } from '@zerolink/shared';
-import { CRYPTO_ERRORS, CRYPTO_POLICY_PATH, cryptoPolicyAt } from '@zerolink/shared/pq1';
+import {
+  CRYPTO_ERRORS,
+  CRYPTO_POLICY_PATH,
+  cryptoPolicyAt,
+  Pq1CreateBeginSchema,
+  Pq1CreateFinishSchema,
+} from '@zerolink/shared/pq1';
 import {
   buildCommitSetCookieHeaders,
   type CommitCookieKind,
@@ -28,7 +34,7 @@ import {
   handleFileUploadComplete,
   handleFileUploadInitiate,
 } from './file-routes.ts';
-import { RequestBodyTooLargeError, readJsonBody } from './request-body.ts';
+import { isPq1, RequestBodyTooLargeError, readJsonBody } from './request-body.ts';
 import { applySecurityHeaders } from './security-headers.ts';
 import { creationError, deploymentPolicy, type PolicyEnv } from './worker-policy.ts';
 
@@ -342,6 +348,7 @@ async function handleLockBegin(
     return errorResponse('BAD_REQUEST', 400);
   }
 
+  if (isPq1(body)) return errorResponse('CRYPTO_SUITE_MISMATCH', 409);
   const parsed = LockBeginRequestSchema.safeParse(body);
   if (!parsed.success) {
     return errorResponse('BAD_REQUEST', 400);
@@ -364,6 +371,7 @@ async function handleLockCommit(
     return errorResponse('BAD_REQUEST', 400);
   }
 
+  if (isPq1(body)) return errorResponse('CRYPTO_SUITE_MISMATCH', 409);
   const parsed = LockCommitRequestSchema.safeParse(body);
   if (!parsed.success) {
     return errorResponse('BAD_REQUEST', 400);
@@ -377,6 +385,7 @@ async function handleLockCommit(
 }
 
 async function handleCreateBegin(
+  pq1: boolean,
   request: Request,
   env: Env,
   pathnameUuid: string
@@ -386,7 +395,8 @@ async function handleCreateBegin(
     return errorResponse('BAD_REQUEST', 400);
   }
 
-  const parsed = CreateBeginRequestSchema.safeParse(body);
+  if (!pq1 && isPq1(body)) return errorResponse('CRYPTO_SUITE_MISMATCH', 409);
+  const parsed = (pq1 ? Pq1CreateBeginSchema : CreateBeginRequestSchema).safeParse(body);
   if (!parsed.success) {
     return errorResponse('BAD_REQUEST', 400);
   }
@@ -408,7 +418,7 @@ async function handleCreateBegin(
     });
   }
 
-  const error = creationError(env, CRYPTO_SUITE.RSA, Date.now());
+  const error = creationError(env, pq1 ? CRYPTO_SUITE.PQ1 : CRYPTO_SUITE.RSA, Date.now());
   if (error) return errorResponse(error, CRYPTO_ERRORS[error]);
   return forwardToSecretVault(env, request, pathnameUuid, '/create_begin', parsed.data);
 }
@@ -423,7 +433,7 @@ async function handleCreateFinish(
     return errorResponse('BAD_REQUEST', 400);
   }
 
-  const parsed = CreateFinishRequestSchema.safeParse(body);
+  const parsed = (isPq1(body) ? Pq1CreateFinishSchema : CreateFinishRequestSchema).safeParse(body);
   if (!parsed.success) {
     return errorResponse('BAD_REQUEST', 400);
   }
@@ -445,6 +455,7 @@ async function handleCompoundBegin(
     return errorResponse('BAD_REQUEST', 400);
   }
 
+  if (isPq1(body)) return errorResponse('CRYPTO_SUITE_MISMATCH', 409);
   const parsed = CompoundBeginRequestSchema.safeParse(body);
   if (!parsed.success) {
     return errorResponse('BAD_REQUEST', 400);
@@ -468,6 +479,7 @@ async function handleCompoundCommit(
     return errorResponse('BAD_REQUEST', 400);
   }
 
+  if (isPq1(body)) return errorResponse('CRYPTO_SUITE_MISMATCH', 409);
   const parsedWebAuthn = CompoundCommitRequestSchema.safeParse(body);
   const parsedSoftkey = SoftkeyCompoundCommitRequestSchema.safeParse(body);
   const parsedData = parsedSoftkey.success
@@ -606,12 +618,12 @@ async function handleApiRequest(request: Request, pathname: string, env: Env): P
     return handleCompoundCommit(request, env, uuid, false);
   }
 
-  const createBeginMatch = pathname.match(/^\/api\/create_begin\/([^/]+)$/u);
+  const createBeginMatch = pathname.match(/^\/api\/(?:pq1\/)?create_begin\/([^/]+)$/u);
   if (createBeginMatch) {
     if (request.method !== 'POST') return methodNotAllowed('POST');
     const uuid = createBeginMatch[1] ?? '';
     if (!isValidUuid(uuid)) return errorResponse('BAD_REQUEST', 400);
-    return handleCreateBegin(request, env, uuid);
+    return handleCreateBegin(pathname.startsWith('/api/pq1/'), request, env, uuid);
   }
 
   const createFinishMatch = pathname.match(/^\/api\/create_finish\/([^/]+)$/u);

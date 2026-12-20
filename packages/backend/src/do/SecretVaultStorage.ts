@@ -1,6 +1,13 @@
-import { CHANNEL_STATE, type ChannelRecord, WS_CLOSE_CHANNEL_GONE } from '@zerolink/shared';
+import {
+  CHANNEL_STATE,
+  type ChannelRecord,
+  CRYPTO_SUITE,
+  WS_CLOSE_CHANNEL_GONE,
+} from '@zerolink/shared';
+import { ActiveChannelSchema } from '@zerolink/shared/pq1';
 import { asUnixMs } from '../crypto/bytes.ts';
 import { deleteMultipartChunks } from '../file-storage.ts';
+import { isPq1 } from '../request-body.ts';
 import { type NonceAlarmState, reconcileNonceAlarmState } from './SecretVaultNonces.ts';
 import {
   CHANNEL_RECORD_KEY,
@@ -9,6 +16,7 @@ import {
   LOCK_CHALLENGE_KEY,
   NONCE_INDEX_KEY_PREFIX,
   NONCE_KEY_PREFIX,
+  StateTransitionError,
   type StoredTerminalTombstone,
   TERMINAL_TOMBSTONE_KEY,
   type VaultContext,
@@ -21,16 +29,50 @@ const LEGACY_LOCK_CHALLENGE_KEY_PREFIX = 'lock_challenge:' as const;
 // Record load/save helpers
 // ---------------------------------------------------------------------------
 
+function checkStoredSuite(record: ChannelRecord) {
+  if (isPq1(record)) {
+    if (
+      record.lockKey === ''
+        ? record.state === CHANNEL_STATE.WAITING &&
+          !record.receiver &&
+          !record.fileRef &&
+          !record.cipherBundle
+        : ActiveChannelSchema.safeParse(record).success
+    )
+      return;
+  } else {
+    // Accept historical records without changing their signed metadata.
+    const payload = record.fileRef ?? record.cipherBundle;
+    if (
+      (!('cryptoSuite' in record) || record.cryptoSuite === CRYPTO_SUITE.RSA) &&
+      !('receiverPubRaw' in record) &&
+      (!record.receiver ||
+        ('pubJwk' in record.receiver &&
+          !('receiverPubRaw' in record.receiver) &&
+          !('pubRaw' in record.receiver))) &&
+      !(record.fileRef && record.cipherBundle) &&
+      (!payload ||
+        ('encContentKey' in payload &&
+          !('kemCiphertext' in payload) &&
+          !('kdfSalt' in payload) &&
+          !('cryptoSuite' in payload))) &&
+      (!record.updateDeliveryProof || !('cryptoSuite' in record.updateDeliveryProof.meta))
+    )
+      return;
+  }
+  throw new StateTransitionError('CRYPTO_SUITE_MISMATCH', 'invalid stored suite');
+}
+
 export async function loadRecord(vc: VaultContext): Promise<ChannelRecord> {
   const record = await vc.ctx.storage.get<ChannelRecord>(CHANNEL_RECORD_KEY);
   if (!record) {
-    const { StateTransitionError } = await import('./SecretVaultTypes.ts');
     throw new StateTransitionError('RECORD_NOT_FOUND', 'channel record not initialized');
   }
   return record;
 }
 
 export async function saveRecord(vc: VaultContext, record: ChannelRecord): Promise<void> {
+  if (isPq1(record)) checkStoredSuite(record);
   await vc.ctx.storage.put(CHANNEL_RECORD_KEY, record);
 }
 
@@ -48,24 +90,33 @@ export async function tryLoadActiveRecord(
   }
 
   if (!shouldPurgeRecord(record, now)) {
-    return record;
+    checkStoredSuite(record);
+    return record.lockKey === '' ? undefined : record;
   }
 
   await finalizeTerminalRecord(vc, record, now);
   return undefined;
 }
 
+export function assertSuite(record: ChannelRecord, pq1: boolean) {
+  if (isPq1(record) !== pq1)
+    throw new StateTransitionError('CRYPTO_SUITE_MISMATCH', 'wrong channel suite');
+}
+
 export async function loadActiveRecord(
   vc: VaultContext,
-  now: number = Date.now()
+  now: number = Date.now(),
+  allowPlaceholder = false
 ): Promise<ChannelRecord> {
   const record = await loadRecord(vc);
+  if (!allowPlaceholder && record.lockKey === '')
+    throw new StateTransitionError('RECORD_NOT_FOUND', 'creation pending');
   if (!shouldPurgeRecord(record, now)) {
+    checkStoredSuite(record);
     return record;
   }
 
   await finalizeTerminalRecord(vc, record, now);
-  const { StateTransitionError } = await import('./SecretVaultTypes.ts');
   throw new StateTransitionError('RECORD_NOT_FOUND', 'channel record not initialized');
 }
 
