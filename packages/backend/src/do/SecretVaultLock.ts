@@ -44,6 +44,7 @@ import {
   type CommitLockChallengeParams,
   LOCK_CHALLENGE_ID_BYTES,
   LOCK_CHALLENGE_KEY,
+  runTransition,
   StateTransitionError,
   type StoredLockChallenge,
   type VaultContext,
@@ -143,7 +144,7 @@ export async function beginLockChallengeInternal(
   lockChallenge: LockChallenge;
   commitCookieSignal?: CommitCookieSignal;
 }> {
-  return vc.ctx.blockConcurrencyWhile(async () => {
+  return runTransition(vc, async () => {
     const record = await loadActiveRecord(vc, context.clock ? undefined : now);
     assertSuite(record, context.pq1 === true);
     assertWaitingState(record);
@@ -232,7 +233,7 @@ export async function commitLockChallengeInternal(
   now: number = Date.now(),
   context: CommitRequestContext = { callerKey: undefined, commitToken: undefined }
 ): Promise<{ commitCookieSignal?: CommitCookieSignal }> {
-  await vc.ctx.blockConcurrencyWhile(async () => {
+  await runTransition(vc, async () => {
     const record = await loadActiveRecord(vc, context.clock ? undefined : now);
     const { uuid, lockChallengeId, receiverPubFpr, lockProof } = params;
     const pq1 = 'receiverPubRaw' in params;

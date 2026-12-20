@@ -242,3 +242,19 @@ export function nonceIndexStorageKey(expiresAt: UnixMs, nonce: Base64Url): strin
   const paddedExpiresAt = String(expiresAt).padStart(NONCE_INDEX_TIMESTAMP_WIDTH, '0');
   return `${NONCE_INDEX_KEY_PREFIX}${paddedExpiresAt}:${nonce}`;
 }
+
+// Expected protocol rejections must not escape the callback. workerd resets
+// the object on a rejected concurrency gate, losing the response and buckets.
+export async function runTransition<T>(vc: VaultContext, apply: () => Promise<T>): Promise<T> {
+  const result = await vc.ctx.blockConcurrencyWhile(async () => {
+    try {
+      return { ok: true as const, value: await apply() };
+    } catch (error) {
+      if (error instanceof StateTransitionError || error instanceof RateLimitError)
+        return { ok: false as const, error };
+      throw error;
+    }
+  });
+  if (!result.ok) throw result.error;
+  return result.value;
+}
