@@ -1,7 +1,6 @@
 import {
   type Base64Url,
   CHANNEL_STATE,
-  type ChannelRecord,
   CompoundBeginRequestSchema,
   CompoundCommitRequestSchema,
   type DecryptFetchDeliveryAuth,
@@ -11,6 +10,7 @@ import {
   type SoftkeyCredential,
   type StoredCredential,
 } from '@zerolink/shared';
+import { Pq1BeginSchema, Pq1LockCommitSchema } from '@zerolink/shared/pq1';
 import { INTERNAL_CALLER_KEY_HEADER, INTERNAL_COMMIT_TOKEN_HEADER } from '../commitTokens.ts';
 import { isPq1 } from '../request-body.ts';
 import { beginCompoundChallengeInternal, commitCompoundInternal } from './SecretVaultCompound.ts';
@@ -24,7 +24,8 @@ import {
 } from './SecretVaultHttp.ts';
 import { beginLockChallengeInternal, commitLockChallengeInternal } from './SecretVaultLock.ts';
 import { loadActiveRecord } from './SecretVaultStorage.ts';
-import type { CommitLockChallengeParams, VaultContext } from './SecretVaultTypes.ts';
+import type { VaultContext } from './SecretVaultTypes.ts';
+import { receiverFingerprint, type VaultRecord } from './SecretVaultTypes.ts';
 
 // ---------------------------------------------------------------------------
 // Request context extraction helpers
@@ -44,9 +45,7 @@ function getCommitTokenFromRequest(request: Request): string | undefined {
 // Decrypt payload builder (used only in handleGetDecryptPayload)
 // ---------------------------------------------------------------------------
 
-function buildDecryptFetchDeliveryAuth(
-  record: ChannelRecord
-): DecryptFetchDeliveryAuth | undefined {
+function buildDecryptFetchDeliveryAuth(record: VaultRecord): DecryptFetchDeliveryAuth | undefined {
   if (!record.updateDeliveryProof) {
     return undefined;
   }
@@ -75,10 +74,10 @@ function buildDecryptFetchDeliveryAuth(
   };
 }
 
-function buildDeliveredPayload(record: ChannelRecord): {
+function buildDeliveredPayload(record: VaultRecord): {
   payloadTransport: 'inline' | 'multipart';
-  cipherBundle?: ChannelRecord['cipherBundle'];
-  fileRef?: ChannelRecord['fileRef'];
+  cipherBundle?: VaultRecord['cipherBundle'];
+  fileRef?: VaultRecord['fileRef'];
 } | null {
   if (record.fileRef) {
     return {
@@ -107,7 +106,7 @@ export async function handleLockBegin(vc: VaultContext, request: Request): Promi
     return jsonError('BAD_REQUEST', 400);
   }
 
-  const parsed = LockBeginRequestSchema.safeParse(body);
+  const parsed = (isPq1(body) ? Pq1BeginSchema : LockBeginRequestSchema).safeParse(body);
   if (!parsed.success) {
     return jsonError('BAD_REQUEST', 400);
   }
@@ -115,9 +114,17 @@ export async function handleLockBegin(vc: VaultContext, request: Request): Promi
   try {
     const result = await beginLockChallengeInternal(vc, parsed.data.uuid, Date.now(), {
       callerKey: getCallerKeyFromRequest(request),
+      pq1: isPq1(body),
     });
     return withCommitCookieSignal(
-      jsonResponse({ ok: true, lockChallenge: result.lockChallenge }, 200),
+      jsonResponse(
+        {
+          ok: true,
+          ...(isPq1(body) ? { cryptoSuite: body.cryptoSuite } : {}),
+          lockChallenge: result.lockChallenge,
+        },
+        200
+      ),
       result.commitCookieSignal
     );
   } catch (error) {
@@ -134,23 +141,21 @@ export async function handleLockCommit(vc: VaultContext, request: Request): Prom
     return jsonError('BAD_REQUEST', 400);
   }
 
-  const parsed = LockCommitRequestSchema.safeParse(body);
+  const parsed = (isPq1(body) ? Pq1LockCommitSchema : LockCommitRequestSchema).safeParse(body);
   if (!parsed.success) {
     return jsonError('BAD_REQUEST', 400);
   }
 
   try {
     // LockCommitRequest is structurally compatible with CommitLockChallengeParams
-    const result = await commitLockChallengeInternal(
-      vc,
-      parsed.data as unknown as CommitLockChallengeParams,
-      Date.now(),
-      {
-        callerKey: getCallerKeyFromRequest(request),
-        commitToken: getCommitTokenFromRequest(request),
-      }
+    const result = await commitLockChallengeInternal(vc, parsed.data, Date.now(), {
+      callerKey: getCallerKeyFromRequest(request),
+      commitToken: getCommitTokenFromRequest(request),
+    });
+    return withCommitCookieSignal(
+      jsonResponse({ ok: true, ...(isPq1(body) ? { cryptoSuite: body.cryptoSuite } : {}) }, 200),
+      result.commitCookieSignal
     );
-    return withCommitCookieSignal(jsonResponse({ ok: true }, 200), result.commitCookieSignal);
   } catch (error) {
     return withCommitCookieSignalFromError(
       error,
@@ -254,9 +259,9 @@ export async function handleGetPublicState(vc: VaultContext): Promise<Response> 
       adminMode: record.adminMode,
       securityProfile: record.securityProfile,
     };
-    if (record.receiver?.pubFpr) {
+    if (record.receiver) {
       // biome-ignore lint/complexity/useLiteralKeys: noPropertyAccessFromIndexSignature requires bracket notation on Record<string, unknown>
-      body['receiverPubFpr'] = record.receiver.pubFpr;
+      body['receiverPubFpr'] = receiverFingerprint(record.receiver);
     }
     return jsonResponse(body, 200);
   } catch (error) {
@@ -283,7 +288,7 @@ export async function handleGetDecryptPayload(vc: VaultContext): Promise<Respons
         payloadTransport: payload.payloadTransport,
         ...(payload.cipherBundle ? { cipherBundle: payload.cipherBundle } : {}),
         ...(payload.fileRef ? { fileRef: payload.fileRef } : {}),
-        receiverPubFpr: record.receiver.pubFpr,
+        receiverPubFpr: receiverFingerprint(record.receiver),
         cipherVersion: record.version - 1,
         ...(record.updateDeliveryProof
           ? { deliveryAuth: buildDecryptFetchDeliveryAuth(record) }
@@ -317,7 +322,7 @@ export async function handleGetFilePayload(vc: VaultContext): Promise<Response> 
         ok: true,
         payloadTransport: 'multipart',
         fileRef: payload.fileRef,
-        receiverPubFpr: record.receiver.pubFpr,
+        receiverPubFpr: receiverFingerprint(record.receiver),
         cipherVersion: record.version - 1,
         deliveredAt: record.deliveredAt,
       },

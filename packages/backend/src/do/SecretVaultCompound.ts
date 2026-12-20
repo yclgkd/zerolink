@@ -3,7 +3,6 @@ import {
   buildCipherBundleAadBytes,
   CHALLENGE_BYTES,
   CHALLENGE_TTL_MS,
-  type ChannelRecord,
   type CompoundChallenge,
   computeIntentHash,
   DOMAIN,
@@ -59,9 +58,11 @@ import {
   type CompoundCommitParams,
   nonceIndexStorageKey,
   nonceStorageKey,
+  receiverFingerprint,
   StateTransitionError,
   type StoredCompoundChallenge,
   type VaultContext,
+  type VaultRecord,
 } from './SecretVaultTypes.ts';
 import { broadcastToWebSockets, buildStateChangedMessage } from './SecretVaultWebSocket.ts';
 
@@ -74,9 +75,9 @@ interface CommitRequestContext extends BeginRequestContext {
 }
 
 function shouldDeletePreviousFileRef(
-  previousFileRef: ChannelRecord['fileRef'],
-  nextFileRef: ChannelRecord['fileRef']
-): previousFileRef is NonNullable<ChannelRecord['fileRef']> {
+  previousFileRef: VaultRecord['fileRef'],
+  nextFileRef: VaultRecord['fileRef']
+): previousFileRef is NonNullable<VaultRecord['fileRef']> {
   if (!previousFileRef) {
     return false;
   }
@@ -228,8 +229,8 @@ export async function beginCompoundChallengeInternal(
     receiverPubFpr?: HexString;
     receiverPubJwk?: RSAPublicKeyJWK;
     currentVersion: number;
-    securityProfile: ChannelRecord['securityProfile'];
-    adminMode: ChannelRecord['adminMode'];
+    securityProfile: VaultRecord['securityProfile'];
+    adminMode: VaultRecord['adminMode'];
   };
   commitCookieSignal?: CommitCookieSignal;
 }> {
@@ -288,8 +289,8 @@ export async function beginCompoundChallengeInternal(
       currentVersion: number;
       receiverPubFpr?: HexString;
       receiverPubJwk?: RSAPublicKeyJWK;
-      securityProfile: ChannelRecord['securityProfile'];
-      adminMode: ChannelRecord['adminMode'];
+      securityProfile: VaultRecord['securityProfile'];
+      adminMode: VaultRecord['adminMode'];
     } = {
       challenge: {
         id: challenge.id,
@@ -312,8 +313,8 @@ export async function beginCompoundChallengeInternal(
       }
     }
     if (record.receiver) {
-      response.receiverPubFpr = record.receiver.pubFpr;
-      response.receiverPubJwk = record.receiver.pubJwk;
+      response.receiverPubFpr = receiverFingerprint(record.receiver);
+      if ('pubJwk' in record.receiver) response.receiverPubJwk = record.receiver.pubJwk;
     }
 
     const commitCookieSignal = await buildCommitCookieSignal(
@@ -357,7 +358,7 @@ export async function commitCompoundInternal(
 
     // M-2: Cross-validate intent.receiverPubFpr against stored receiver fingerprint
     if (intent.op === 'update' && record.receiver) {
-      if (intent.receiverPubFpr !== record.receiver.pubFpr) {
+      if (intent.receiverPubFpr !== receiverFingerprint(record.receiver)) {
         throw new StateTransitionError(
           'LOCK_FORBIDDEN',
           'intent receiverPubFpr does not match locked receiver fingerprint'
@@ -442,7 +443,7 @@ export async function commitCompoundInternal(
       if (intent.fileRef) {
         await validateMultipartFileRef(vc, intent);
       } else {
-        await validateCipherBundle(intent, record.receiver.pubFpr);
+        await validateCipherBundle(intent, receiverFingerprint(record.receiver));
       }
     }
 
@@ -571,7 +572,7 @@ export async function commitCompoundInternal(
       consumedAt: asUnixMs(now),
     });
 
-    const updatedRecord: ChannelRecord =
+    const updatedRecord: VaultRecord =
       verifiedWebAuthnSignCount === null
         ? nextRecord
         : {

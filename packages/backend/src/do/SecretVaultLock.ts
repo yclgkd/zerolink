@@ -6,6 +6,11 @@ import {
   type LockChallenge,
 } from '@zerolink/shared';
 import {
+  type Pq1LockCommitSchema,
+  pq1LockProof,
+  pq1ReceiverFingerprint,
+} from '@zerolink/shared/pq1';
+import {
   COMMIT_TOKEN_MODE,
   type CommitCookieKind,
   type CommitCookieSignal,
@@ -47,6 +52,7 @@ import { broadcastToWebSockets, buildStateChangedMessage } from './SecretVaultWe
 const LEGACY_LOCK_CHALLENGE_KEY_PREFIX = 'lock_challenge:' as const;
 
 interface BeginRequestContext {
+  pq1?: boolean;
   callerKey: Base64Url | undefined;
 }
 
@@ -137,7 +143,7 @@ export async function beginLockChallengeInternal(
 }> {
   return vc.ctx.blockConcurrencyWhile(async () => {
     const record = await loadActiveRecord(vc, now);
-    assertSuite(record, false);
+    assertSuite(record, context.pq1 === true);
     assertWaitingState(record);
     assertUuidMatch(record.uuid, uuid);
 
@@ -215,20 +221,15 @@ export async function beginLockChallengeInternal(
 
 export async function commitLockChallengeInternal(
   vc: VaultContext,
-  {
-    uuid,
-    lockChallengeId,
-    lockProof,
-    receiverPubJwk,
-    receiverPubFpr,
-    lockedAt,
-  }: CommitLockChallengeParams,
+  params: CommitLockChallengeParams | ReturnType<typeof Pq1LockCommitSchema.parse>,
   now: number = Date.now(),
   context: CommitRequestContext = { callerKey: undefined, commitToken: undefined }
 ): Promise<{ commitCookieSignal?: CommitCookieSignal }> {
   await vc.ctx.blockConcurrencyWhile(async () => {
     const record = await loadActiveRecord(vc, now);
-    assertSuite(record, false);
+    const { uuid, lockChallengeId, receiverPubFpr, lockProof } = params;
+    const pq1 = 'receiverPubRaw' in params;
+    assertSuite(record, pq1);
     assertWaitingState(record);
     assertUuidMatch(record.uuid, uuid);
 
@@ -285,39 +286,53 @@ export async function commitLockChallengeInternal(
       })
     );
 
-    const expectedProof = await sha256Hex([
-      toUtf8Bytes(DOMAIN.LOCK_PROOF),
-      toUtf8Bytes(record.uuid),
-      decodeBase64Url(challenge.id),
-      decodeBase64Url(challenge.challenge),
-      decodeBase64Url(record.lockKey),
-    ]);
+    const expectedProof = pq1
+      ? await pq1LockProof(record.lockKey, {
+          uuid,
+          lockChallengeId,
+          receiverPubFpr,
+          lockChallenge: challenge.challenge,
+        })
+      : await sha256Hex([
+          toUtf8Bytes(DOMAIN.LOCK_PROOF),
+          toUtf8Bytes(record.uuid),
+          decodeBase64Url(challenge.id),
+          decodeBase64Url(challenge.challenge),
+          decodeBase64Url(record.lockKey),
+        ]);
     if (!constantTimeEqual(expectedProof, lockProof)) {
       throw new StateTransitionError('LOCK_FORBIDDEN', 'lock proof mismatch');
     }
 
-    // M-1: Validate receiverPubFpr matches SHA256(SPKI(receiverPubJwk))
-    const cryptoApiLock = getCryptoApi();
-    let importedReceiverKey: CryptoKey;
-    try {
-      importedReceiverKey = await cryptoApiLock.subtle.importKey(
-        'jwk',
-        receiverPubJwk as unknown as JsonWebKey,
-        { name: 'RSA-OAEP', hash: 'SHA-256' },
-        true,
-        ['encrypt']
+    let computedFpr: string;
+    if (pq1) {
+      computedFpr = await pq1ReceiverFingerprint(params.receiverPubRaw);
+    } else {
+      // M-1: Validate receiverPubFpr matches SHA256(SPKI(receiverPubJwk))
+      const cryptoApiLock = getCryptoApi();
+      let importedReceiverKey: CryptoKey;
+      try {
+        importedReceiverKey = await cryptoApiLock.subtle.importKey(
+          'jwk',
+          params.receiverPubJwk as unknown as JsonWebKey,
+          { name: 'RSA-OAEP', hash: 'SHA-256' },
+          true,
+          ['encrypt']
+        );
+      } catch {
+        throw new StateTransitionError('LOCK_FORBIDDEN', 'invalid receiver public key JWK');
+      }
+      const spkiBytes = new Uint8Array(
+        await cryptoApiLock.subtle.exportKey('spki', importedReceiverKey)
       );
-    } catch {
-      throw new StateTransitionError('LOCK_FORBIDDEN', 'invalid receiver public key JWK');
+      computedFpr = await sha256Hex([spkiBytes]);
     }
-    const spkiBytes = new Uint8Array(
-      await cryptoApiLock.subtle.exportKey('spki', importedReceiverKey)
-    );
-    const computedFpr = await sha256Hex([spkiBytes]);
     if (computedFpr !== receiverPubFpr) {
       throw new StateTransitionError(
         'LOCK_FORBIDDEN',
-        'receiverPubFpr does not match SHA256(SPKI(receiverPubJwk))'
+        pq1
+          ? 'receiverPubFpr does not match X-Wing key'
+          : 'receiverPubFpr does not match SHA256(SPKI(receiverPubJwk))'
       );
     }
 
@@ -328,11 +343,7 @@ export async function commitLockChallengeInternal(
         consumedAt: asUnixMs(now),
       },
     });
-    const nextRecord = new SecretVaultStateMachine(record).commitLock({
-      receiverPubJwk,
-      receiverPubFpr,
-      lockedAt,
-    });
+    const nextRecord = new SecretVaultStateMachine(record).commitLock(params);
     await saveRecord(vc, nextRecord);
     await scheduleNextAlarm(vc, now);
 

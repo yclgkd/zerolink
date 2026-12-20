@@ -1,10 +1,13 @@
 import type {
   AssertionJSON,
   Base64Url,
+  ChannelRecord,
   CipherBundle,
+  CryptoSuite,
   HexString,
   ManageIntent,
   MultipartFileRef,
+  ReceiverIdentity,
   RSAPublicKeyJWK,
   StoredUpdateDeliveryProof,
   UnixMs,
@@ -27,6 +30,16 @@ export interface SecretVaultEnv extends PolicyEnv {
   FILE_CHUNK_SIZE_BYTES?: string;
   FILE_MAX_CHUNKS?: string;
   FILE_MULTIPART_SUPPORTED?: string;
+}
+
+export type VaultRecord = Omit<ChannelRecord, 'receiver'> & {
+  cryptoSuite?: CryptoSuite;
+  receiver?:
+    | ReceiverIdentity
+    | { pubFpr?: never; receiverPubRaw: Base64Url; receiverPubFpr: HexString; lockedAt: UnixMs };
+};
+export function receiverFingerprint(receiver: NonNullable<VaultRecord['receiver']>) {
+  return 'receiverPubRaw' in receiver ? receiver.receiverPubFpr : receiver.pubFpr;
 }
 
 export interface CommitLockParams {

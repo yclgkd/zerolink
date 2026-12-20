@@ -1,10 +1,14 @@
 import {
-  type ChannelRecord,
+  CRYPTO_SUITE,
+  parseUniqueJson,
   WS_CLOSE_CHANNEL_GONE,
   WS_CLOSE_INVALID_PAYLOAD,
   WsClientMessageSchema,
   type WsServerMessage,
 } from '@zerolink/shared';
+import { Pq1WsSubscribeSchema } from '@zerolink/shared/pq1';
+import { isPq1 } from '../request-body.ts';
+import { receiverFingerprint, type VaultRecord } from './SecretVaultTypes.ts';
 
 // ─── Accept WebSocket Upgrade ────────────────────────────────────────────────
 
@@ -46,6 +50,7 @@ export function broadcastToWebSockets(state: DurableObjectState, message: WsServ
 
   for (const ws of sockets) {
     try {
+      if (isPq1(message) && ws.deserializeAttachment() !== CRYPTO_SUITE.PQ1) continue;
       ws.send(payload);
     } catch {
       try {
@@ -58,20 +63,21 @@ export function broadcastToWebSockets(state: DurableObjectState, message: WsServ
 }
 
 /**
- * Build a `state_changed` WsServerMessage from a ChannelRecord.
+ * Build a `state_changed` WsServerMessage from a VaultRecord.
  * Only includes public fields — never secrets, keys, or cipher bundles.
  */
-export function buildStateChangedMessage(record: ChannelRecord): WsServerMessage {
+export function buildStateChangedMessage(record: VaultRecord): WsServerMessage {
   const base = {
     type: 'state_changed' as const,
     state: record.state,
+    ...(isPq1(record) ? { cryptoSuite: record.cryptoSuite } : {}),
     version: record.version,
     adminMode: record.adminMode,
     securityProfile: record.securityProfile,
   };
 
-  if (record.receiver?.pubFpr) {
-    return { ...base, receiverPubFpr: record.receiver.pubFpr };
+  if (record.receiver) {
+    return { ...base, receiverPubFpr: receiverFingerprint(record.receiver) };
   }
 
   return base;
@@ -87,18 +93,26 @@ export function buildStateChangedMessage(record: ChannelRecord): WsServerMessage
 export function handleWebSocketMessage(
   ws: WebSocket,
   data: string | ArrayBuffer,
-  currentRecord: ChannelRecord | undefined
+  currentRecord: VaultRecord | undefined
 ): void {
   const raw = typeof data === 'string' ? data : new TextDecoder().decode(data);
 
-  const parsed = WsClientMessageSchema.safeParse(safeJsonParse(raw));
-  if (!parsed.success) {
+  let msg:
+    | ReturnType<typeof Pq1WsSubscribeSchema.parse>
+    | ReturnType<typeof WsClientMessageSchema.parse>;
+  try {
+    const value = parseUniqueJson(raw, new Set(), true);
+    if (isPq1(value)) {
+      msg = Pq1WsSubscribeSchema.parse(value);
+    } else {
+      if (value && typeof value === 'object' && 'cryptoSuite' in value)
+        throw new Error('invalid suite');
+      msg = WsClientMessageSchema.parse(value);
+    }
+  } catch {
     ws.close(WS_CLOSE_INVALID_PAYLOAD, 'invalid message');
     return;
   }
-
-  const msg = parsed.data;
-
   if (msg.type === 'ping') {
     trySend(ws, JSON.stringify({ type: 'pong' }));
     return;
@@ -110,6 +124,11 @@ export function handleWebSocketMessage(
       return;
     }
 
+    if (currentRecord.uuid !== msg.uuid || isPq1(currentRecord) !== isPq1(msg)) {
+      ws.close(WS_CLOSE_INVALID_PAYLOAD, 'invalid channel');
+      return;
+    }
+    if (isPq1(currentRecord)) ws.serializeAttachment(CRYPTO_SUITE.PQ1);
     // Send current state snapshot so client has immediate data
     trySend(ws, JSON.stringify(buildStateChangedMessage(currentRecord)));
   }
@@ -134,14 +153,6 @@ export function handleWebSocketError(ws: WebSocket): void {
 }
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────
-
-function safeJsonParse(raw: string): unknown {
-  try {
-    return JSON.parse(raw);
-  } catch {
-    return null;
-  }
-}
 
 function trySend(ws: WebSocket, data: string): void {
   try {

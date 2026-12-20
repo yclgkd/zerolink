@@ -1,16 +1,16 @@
-import type { ChannelRecord } from '@zerolink/shared';
 import { CHANNEL_STATE } from '@zerolink/shared';
-import type { CommitDeliveryParams, CommitLockParams } from './SecretVaultTypes.ts';
+import type { Pq1LockCommitSchema } from '@zerolink/shared/pq1';
+import type { CommitDeliveryParams, CommitLockParams, VaultRecord } from './SecretVaultTypes.ts';
 import { StateTransitionError } from './SecretVaultTypes.ts';
 
 export class SecretVaultStateMachine {
-  private readonly record: ChannelRecord;
+  private readonly record: VaultRecord;
 
-  constructor(record: ChannelRecord) {
+  constructor(record: VaultRecord) {
     this.record = record;
   }
 
-  commitLock({ receiverPubJwk, receiverPubFpr, lockedAt }: CommitLockParams): ChannelRecord {
+  commitLock(params: CommitLockParams | ReturnType<typeof Pq1LockCommitSchema.parse>): VaultRecord {
     if (
       this.record.state === CHANNEL_STATE.DELETED ||
       this.record.state === CHANNEL_STATE.EXPIRED
@@ -31,11 +31,18 @@ export class SecretVaultStateMachine {
     return {
       ...this.record,
       state: CHANNEL_STATE.LOCKED,
-      receiver: {
-        pubJwk: receiverPubJwk,
-        pubFpr: receiverPubFpr,
-        lockedAt,
-      },
+      receiver:
+        'receiverPubRaw' in params
+          ? {
+              receiverPubRaw: params.receiverPubRaw,
+              receiverPubFpr: params.receiverPubFpr,
+              lockedAt: params.lockedAt,
+            }
+          : {
+              pubJwk: params.receiverPubJwk,
+              pubFpr: params.receiverPubFpr,
+              lockedAt: params.lockedAt,
+            },
     };
   }
 
@@ -45,7 +52,7 @@ export class SecretVaultStateMachine {
     updateDeliveryProof,
     deliveredAt,
     expiresAt,
-  }: CommitDeliveryParams): ChannelRecord {
+  }: CommitDeliveryParams): VaultRecord {
     if (
       this.record.state === CHANNEL_STATE.DELETED ||
       this.record.state === CHANNEL_STATE.EXPIRED
@@ -66,7 +73,7 @@ export class SecretVaultStateMachine {
       );
     }
 
-    const nextRecord: ChannelRecord = {
+    const nextRecord: VaultRecord = {
       ...this.record,
       state: CHANNEL_STATE.DELIVERED,
       deliveredAt,
@@ -94,7 +101,7 @@ export class SecretVaultStateMachine {
     return nextRecord;
   }
 
-  commitDelete(): ChannelRecord {
+  commitDelete(): VaultRecord {
     if (
       this.record.state === CHANNEL_STATE.DELETED ||
       this.record.state === CHANNEL_STATE.EXPIRED
@@ -111,7 +118,7 @@ export class SecretVaultStateMachine {
     };
   }
 
-  expire(): ChannelRecord {
+  expire(): VaultRecord {
     if (
       this.record.state === CHANNEL_STATE.DELETED ||
       this.record.state === CHANNEL_STATE.EXPIRED

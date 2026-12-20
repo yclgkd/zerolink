@@ -33,6 +33,7 @@ import {
   type StoredTerminalTombstone,
   TERMINAL_TOMBSTONE_KEY,
 } from '../../SecretVault.ts';
+import type { VaultRecord } from '../../SecretVaultTypes.ts';
 
 // ---------------------------------------------------------------------------
 // Type-cast helpers
@@ -328,7 +329,7 @@ export function createChannelRecord(
 // DurableObject state mock
 // ---------------------------------------------------------------------------
 
-export function createMockState(initialRecord?: ChannelRecord): {
+export function createMockState(initialRecord?: VaultRecord): {
   state: DurableObjectState;
   snapshot: Map<string, unknown>;
   getAlarm: () => number | null;
@@ -523,7 +524,7 @@ export async function createBoundCommitToken(
 // ---------------------------------------------------------------------------
 
 export function expectStateTransitionError(
-  operation: () => ChannelRecord,
+  operation: () => VaultRecord,
   expectedCode: StateTransitionError['code']
 ): void {
   try {
