@@ -101,6 +101,7 @@ import {
   type CompoundCommitParams,
   CREATION_CHALLENGE_KEY,
   type RateLimitWindow,
+  runTransition,
   type SecretVaultEnv,
   StateTransitionError,
   type StoredTerminalTombstone,
@@ -263,7 +264,7 @@ export class SecretVault implements VaultContext {
   }
 
   async commitDelete(): Promise<VaultRecord> {
-    return this.ctx.blockConcurrencyWhile(async () => {
+    return runTransition(this, async () => {
       const current = await loadActiveRecord(this);
       const next = new SecretVaultStateMachine(current).commitDelete();
       await finalizeTerminalState(this, current.uuid, 'deleted', undefined, current.fileRef);
@@ -272,7 +273,7 @@ export class SecretVault implements VaultContext {
   }
 
   async expire(): Promise<VaultRecord> {
-    return this.ctx.blockConcurrencyWhile(async () => {
+    return runTransition(this, async () => {
       const current = await loadActiveRecord(this);
       const next = new SecretVaultStateMachine(current).expire();
       await finalizeTerminalState(this, current.uuid, 'expired', undefined, current.fileRef);
@@ -287,7 +288,7 @@ export class SecretVault implements VaultContext {
     ttl: VaultRecord['ttl'] = CHANNEL_TTL_MS.ONE_HOUR,
     pq1 = false
   ): Promise<Record<string, unknown>> {
-    return this.ctx.blockConcurrencyWhile(async () => {
+    return runTransition(this, async () => {
       const tombstone = await this.ctx.storage.get<StoredTerminalTombstone>(TERMINAL_TOMBSTONE_KEY);
       if (tombstone) {
         throw new StateTransitionError('INVALID_TRANSITION', 'channel already exists');
@@ -350,7 +351,7 @@ export class SecretVault implements VaultContext {
     softkeyPubJwk?: ECDSAPublicKeyJWK;
     lockKeyB64u: Base64Url;
   }): Promise<void> {
-    await this.ctx.blockConcurrencyWhile(async () => {
+    await runTransition(this, async () => {
       const record = await loadActiveRecord(this, Date.now(), true);
       assertSuite(record, isPq1(params));
       assertUuidMatch(record.uuid, params.uuid);
@@ -525,7 +526,7 @@ export class SecretVault implements VaultContext {
   private async applyTransition(
     transition: (machine: SecretVaultStateMachine) => VaultRecord
   ): Promise<VaultRecord> {
-    return this.ctx.blockConcurrencyWhile(async () => {
+    return runTransition(this, async () => {
       const current = await loadActiveRecord(this);
       const next = transition(new SecretVaultStateMachine(current));
       await saveRecord(this, next);

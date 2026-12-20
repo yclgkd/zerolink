@@ -69,6 +69,7 @@ import {
   nonceIndexStorageKey,
   nonceStorageKey,
   receiverFingerprint,
+  runTransition,
   StateTransitionError,
   type StoredCompoundChallenge,
   type VaultContext,
@@ -268,7 +269,7 @@ export async function beginCompoundChallengeInternal(
   };
   commitCookieSignal?: CommitCookieSignal;
 }> {
-  return vc.ctx.blockConcurrencyWhile(async () => {
+  return runTransition(vc, async () => {
     const record = await loadActiveRecord(vc, context.clock ? undefined : now);
     assertSuite(record, context.pq1 === true);
     assertUuidMatch(record.uuid, uuid);
@@ -378,7 +379,7 @@ export async function commitCompoundInternal(
   now: number = Date.now(),
   context: CommitRequestContext = { callerKey: undefined, commitToken: undefined }
 ): Promise<{ commitCookieSignal?: CommitCookieSignal }> {
-  await vc.ctx.blockConcurrencyWhile(async () => {
+  await runTransition(vc, async () => {
     const record = await loadActiveRecord(vc, context.clock ? undefined : now);
     assertSuite(record, isPq1(params));
     const previousFileRef = record.fileRef;
