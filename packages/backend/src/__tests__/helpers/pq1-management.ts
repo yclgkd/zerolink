@@ -59,7 +59,11 @@ export async function signedChannel(secure: boolean) {
   );
   expect((await commit()).status).toBe(200);
 
-  async function prepare(op: 'update' | 'delete', fileRef?: unknown) {
+  async function prepare(
+    op: 'update' | 'delete',
+    fileRef?: unknown,
+    bundle = vectors.text.intent.cipherBundle
+  ) {
     const response = await h.dispatch(
       `/api/manage/compound_begin/${uuid}`,
       'POST',
@@ -79,7 +83,6 @@ export async function signedChannel(secure: boolean) {
       timestamp: Date.now(),
       nonce: encodeBase64Url(crypto.getRandomValues(new Uint8Array(24))),
     };
-    const bundle = vectors.text.intent.cipherBundle;
     const aad = encodeBase64Url(
       pq1TextAad(
         await pq1ContentContext({ uuid, version, receiverPubFpr, payloadKind: 'text' }, bundle)

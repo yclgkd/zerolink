@@ -634,7 +634,7 @@ export async function commitCompoundInternal(
 
     checkLive(record, context.clock?.() ?? now, challenge);
     checkLive(updatedRecord, context.clock?.() ?? now);
-    await saveRecord(vc, updatedRecord);
+    await saveRecord(vc, updatedRecord, record);
 
     if (shouldDeletePreviousFileRef(previousFileRef, updatedRecord.fileRef)) {
       await deleteMultipartChunks(vc.env.FILE_BUCKET, previousFileRef).catch((error: unknown) => {
