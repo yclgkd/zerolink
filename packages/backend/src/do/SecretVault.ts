@@ -6,6 +6,7 @@ import {
   CHANNEL_TTL_MS,
   type ChannelRecord,
   type CompoundChallenge,
+  CRYPTO_SUITE,
   CreateBeginRequestSchema,
   CreateFinishRequestSchema,
   type ECDSAPublicKeyJWK,
@@ -19,6 +20,7 @@ import {
 import { type AttestationVerificationResult, verifyAttestation } from '../crypto/attestation.ts';
 import { asUnixMs, decodeBase64Url, encodeBase64Url, getCryptoApi } from '../crypto/bytes.ts';
 import { generateCreationOptions } from '../crypto/webauthn.ts';
+import { creationError } from '../worker-policy.ts';
 import { beginCompoundChallengeInternal, commitCompoundInternal } from './SecretVaultCompound.ts';
 import {
   handleCompoundBegin,
@@ -288,6 +290,8 @@ export class SecretVault implements VaultContext {
         throw new StateTransitionError('INVALID_TRANSITION', 'channel already exists');
       }
 
+      const error = creationError(this.env, CRYPTO_SUITE.RSA, now);
+      if (error) throw new StateTransitionError(error, 'creation policy');
       const cryptoApi = getCryptoApi();
       const challenge = cryptoApi.getRandomValues(new Uint8Array(CHALLENGE_BYTES));
 
@@ -337,6 +341,16 @@ export class SecretVault implements VaultContext {
       if (record.lockKey !== '') {
         throw new StateTransitionError('INVALID_TRANSITION', 'channel already finalized');
       }
+
+      const checkPolicy = async () => {
+        const error = creationError(this.env, CRYPTO_SUITE.RSA, Date.now());
+        if (!error) return;
+        if (error === 'CRYPTO_CREATE_FORBIDDEN') {
+          await finalizeTerminalState(this, record.uuid, 'expired');
+        }
+        throw new StateTransitionError(error, 'creation policy');
+      };
+      await checkPolicy();
 
       // H-1: Enforce securityProfile → adminMode binding (prevent downgrade attack)
       const requiresWebAuthn = record.securityProfile === 'secure';
@@ -417,6 +431,7 @@ export class SecretVault implements VaultContext {
         lockKey: params.lockKeyB64u,
       };
 
+      await checkPolicy();
       await saveRecord(this, updatedRecord as ChannelRecord);
       await scheduleNextAlarm(this);
     });

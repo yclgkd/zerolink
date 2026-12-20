@@ -10,14 +10,14 @@ import type {
   UnixMs,
 } from '@zerolink/shared';
 import type { CommitCookieSignal } from '../commitTokens.ts';
+import type { PolicyEnv } from '../worker-policy.ts';
 
 // ---------------------------------------------------------------------------
 // Public interfaces
 // ---------------------------------------------------------------------------
 
-export interface SecretVaultEnv {
+export interface SecretVaultEnv extends PolicyEnv {
   SECRET_VAULT: DurableObjectNamespace;
-  APP_ENV: string;
   COMMIT_TOKEN_SECRET: string;
   RP_ID: string;
   RP_ORIGIN: string;
@@ -129,6 +129,9 @@ export interface MethodNotAllowedResponse extends ErrorResponse {
 // ---------------------------------------------------------------------------
 
 export type StateTransitionErrorCode =
+  | 'CRYPTO_POLICY_UNAVAILABLE'
+  | 'CRYPTO_CREATE_FORBIDDEN'
+  | 'CRYPTO_SUITE_MISMATCH'
   | 'INVALID_TRANSITION'
   | 'TERMINAL_STATE'
   | 'RECORD_NOT_FOUND'

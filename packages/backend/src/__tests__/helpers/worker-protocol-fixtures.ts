@@ -2,6 +2,7 @@ import type { Base64Url } from '@zerolink/shared';
 import { createMockState, RP_ID, RP_ORIGIN } from '../../do/__tests__/helpers/vault-fixtures.ts';
 import { SecretVault } from '../../do/SecretVault.ts';
 import type { Env } from '../../index.ts';
+import type { PolicyEnv } from '../../worker-policy.ts';
 import { createMockR2Bucket } from './r2-fixtures.ts';
 import { dispatch, getSetCookieHeaders } from './worker-fixtures.ts';
 
@@ -30,7 +31,9 @@ function requestFromInput(input: RequestInfo | URL, init?: RequestInit): Request
   return new Request(typeof input === 'string' ? input : input.toString(), init);
 }
 
-export function createWorkerProtocolHarness(): WorkerProtocolHarness {
+export function createWorkerProtocolHarness(
+  policy: Partial<PolicyEnv> = {}
+): WorkerProtocolHarness {
   const vaults = new Map<string, DurableObjectHarness>();
   const fileBucket = createMockR2Bucket();
 
@@ -59,6 +62,7 @@ export function createWorkerProtocolHarness(): WorkerProtocolHarness {
     const vault = new SecretVault(state, {
       SECRET_VAULT: namespace,
       APP_ENV: 'test',
+      ...policy,
       COMMIT_TOKEN_SECRET: 'commit-token-secret',
       RP_ID,
       RP_ORIGIN,
@@ -81,6 +85,7 @@ export function createWorkerProtocolHarness(): WorkerProtocolHarness {
     } as Fetcher,
     FILE_BUCKET: fileBucket,
     APP_ENV: 'test',
+    ...policy,
     COMMIT_TOKEN_SECRET: 'commit-token-secret',
     RP_ID,
     RP_ORIGIN,

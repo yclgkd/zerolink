@@ -1,12 +1,14 @@
 import {
   CompoundBeginRequestSchema,
   CompoundCommitRequestSchema,
+  CRYPTO_SUITE,
   CreateBeginRequestSchema,
   CreateFinishRequestSchema,
   LockBeginRequestSchema,
   LockCommitRequestSchema,
   SoftkeyCompoundCommitRequestSchema,
 } from '@zerolink/shared';
+import { CRYPTO_ERRORS, CRYPTO_POLICY_PATH, cryptoPolicyAt } from '@zerolink/shared/pq1';
 import {
   buildCommitSetCookieHeaders,
   type CommitCookieKind,
@@ -28,11 +30,11 @@ import {
 } from './file-routes.ts';
 import { RequestBodyTooLargeError, readJsonBody } from './request-body.ts';
 import { applySecurityHeaders } from './security-headers.ts';
+import { creationError, deploymentPolicy, type PolicyEnv } from './worker-policy.ts';
 
-export interface Env {
+export interface Env extends PolicyEnv {
   SECRET_VAULT: DurableObjectNamespace;
   ASSETS: Fetcher;
-  APP_ENV: string;
   COMMIT_TOKEN_SECRET: string;
   RP_ID: string;
   RP_ORIGIN: string;
@@ -406,6 +408,8 @@ async function handleCreateBegin(
     });
   }
 
+  const error = creationError(env, CRYPTO_SUITE.RSA, Date.now());
+  if (error) return errorResponse(error, CRYPTO_ERRORS[error]);
   return forwardToSecretVault(env, request, pathnameUuid, '/create_begin', parsed.data);
 }
 
@@ -501,6 +505,14 @@ async function forwardWebSocketUpgrade(
 async function handleApiRequest(request: Request, pathname: string, env: Env): Promise<Response> {
   if (request.method === 'OPTIONS') {
     return preflight();
+  }
+
+  if (pathname === CRYPTO_POLICY_PATH) {
+    if (request.method !== 'GET') return methodNotAllowed('GET');
+    const policy = deploymentPolicy(env);
+    return policy
+      ? jsonApiResponse(cryptoPolicyAt(policy, Date.now()), 200)
+      : errorResponse('CRYPTO_POLICY_UNAVAILABLE', 503);
   }
 
   if (pathname === FILE_POLICY_PATH) {
