@@ -131,6 +131,8 @@ func (tx *ChannelTx) SaveChannel(ctx context.Context, channel Channel) (*Channel
 	}
 
 	row, err := tx.queries.UpsertChannel(ctx, sqlcgen.UpsertChannelParams{
+		CryptoSuite:         normalized.CryptoSuite,
+		ReceiverPubRaw:      stringPointer(normalized.ReceiverPubRaw),
 		Uuid:                normalized.UUID,
 		State:               string(normalized.State),
 		CreatedAt:           requiredTimestamp(normalized.CreatedAt),
@@ -455,6 +457,9 @@ func (tx *ChannelTx) normalizeChannel(channel Channel) (Channel, error) {
 		return Channel{}, errors.New("securityProfile is required")
 	}
 
+	if channel.CryptoSuite == "" {
+		channel.CryptoSuite = CryptoSuiteRSA
+	}
 	channel.CreatedAt = channel.CreatedAt.UTC()
 	channel.ExpiresAt = channel.ExpiresAt.UTC()
 	channel.LockedAt = timePointerUTC(channel.LockedAt)
@@ -492,6 +497,8 @@ func advisoryLockKey(channelID string) int64 {
 
 func channelFromSQL(row sqlcgen.Channel) Channel {
 	return Channel{
+		CryptoSuite:         row.CryptoSuite,
+		ReceiverPubRaw:      stringPointerFromSQL(row.ReceiverPubRaw),
 		UUID:                row.Uuid,
 		State:               ChannelState(row.State),
 		CreatedAt:           row.CreatedAt.Time.UTC(),

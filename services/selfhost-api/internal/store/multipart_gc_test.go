@@ -45,6 +45,9 @@ func TestCleanupOrphanMultipartChunksDeletesOnlyStaleOrphans(t *testing.T) {
 	saveMultipartChannelForCleanupTest(t, db, Channel{
 		UUID:            "active-multipart-channel",
 		State:           ChannelStateDelivered,
+		ReceiverPubJWK:  json.RawMessage(`{"kty":"RSA"}`),
+		ReceiverPubFpr:  stringPtrValue("receiver-fingerprint"),
+		LockedAt:        timePtrValue(now.Add(-time.Hour)),
 		CreatedAt:       now.Add(-time.Hour),
 		ExpiresAt:       now.Add(time.Hour),
 		TTLMS:           int64((2 * time.Hour) / time.Millisecond),
@@ -56,6 +59,9 @@ func TestCleanupOrphanMultipartChunksDeletesOnlyStaleOrphans(t *testing.T) {
 	saveMultipartChannelForCleanupTest(t, db, Channel{
 		UUID:            "expired-multipart-channel",
 		State:           ChannelStateDelivered,
+		ReceiverPubJWK:  json.RawMessage(`{"kty":"RSA"}`),
+		ReceiverPubFpr:  stringPtrValue("receiver-fingerprint"),
+		LockedAt:        timePtrValue(now.Add(-time.Hour)),
 		CreatedAt:       now.Add(-2 * time.Hour),
 		ExpiresAt:       now.Add(-time.Minute),
 		TTLMS:           int64((time.Hour) / time.Millisecond),

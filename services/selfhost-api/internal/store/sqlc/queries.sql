@@ -16,10 +16,12 @@ SELECT
   receiver_pub_fpr,
   locked_at,
   cipher_bundle,
-  file_ref,
   update_delivery_proof,
   delivered_at,
-  version
+  version,
+  file_ref,
+  crypto_suite,
+  receiver_pub_raw
 FROM channels
 WHERE uuid = $1
 LIMIT 1;
@@ -39,10 +41,12 @@ INSERT INTO channels (
   receiver_pub_fpr,
   locked_at,
   cipher_bundle,
-  file_ref,
   update_delivery_proof,
   delivered_at,
-  version
+  version,
+  file_ref,
+  crypto_suite,
+  receiver_pub_raw
 ) VALUES (
   $1,
   $2,
@@ -60,10 +64,14 @@ INSERT INTO channels (
   $14,
   $15,
   $16,
-  $17
+  $17,
+  $18,
+  $19
 )
 ON CONFLICT (uuid) DO UPDATE SET
   state = EXCLUDED.state,
+  crypto_suite = EXCLUDED.crypto_suite,
+  receiver_pub_raw = EXCLUDED.receiver_pub_raw,
   created_at = EXCLUDED.created_at,
   expires_at = EXCLUDED.expires_at,
   ttl_ms = EXCLUDED.ttl_ms,
@@ -93,10 +101,12 @@ RETURNING
   receiver_pub_fpr,
   locked_at,
   cipher_bundle,
-  file_ref,
   update_delivery_proof,
   delivered_at,
-  version;
+  version,
+  file_ref,
+  crypto_suite,
+  receiver_pub_raw;
 
 -- name: DeleteChannel :exec
 DELETE FROM channels

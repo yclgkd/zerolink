@@ -253,6 +253,9 @@ func TestFinalizeTerminalStatePreservesDeleteTombstone(t *testing.T) {
 	channel := Channel{
 		UUID:            "channel-delete-finalize",
 		State:           ChannelStateDelivered,
+		ReceiverPubJWK:  json.RawMessage(`{"kty":"RSA"}`),
+		ReceiverPubFpr:  stringPtrValue("receiver-fingerprint"),
+		LockedAt:        timePtrValue(now.Add(-time.Hour)),
 		CreatedAt:       now.Add(-time.Hour),
 		ExpiresAt:       now.Add(30 * time.Minute),
 		TTLMS:           int64(time.Hour / time.Millisecond),
@@ -346,6 +349,9 @@ func TestFinalizeTerminalStateBestEffortMultipartCleanup(t *testing.T) {
 	channel := Channel{
 		UUID:            "channel-delete-best-effort-cleanup",
 		State:           ChannelStateDelivered,
+		ReceiverPubJWK:  json.RawMessage(`{"kty":"RSA"}`),
+		ReceiverPubFpr:  stringPtrValue("receiver-fingerprint"),
+		LockedAt:        timePtrValue(now.Add(-time.Hour)),
 		CreatedAt:       now.Add(-time.Hour),
 		ExpiresAt:       now.Add(30 * time.Minute),
 		TTLMS:           int64(time.Hour / time.Millisecond),
