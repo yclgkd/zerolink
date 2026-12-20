@@ -1,22 +1,28 @@
 import {
   AES_GCM,
   type Base64Url,
+  computeIntentHash,
   FileFetchResponseSchema,
-  type FileUploadCompleteRequest,
   FileUploadCompleteRequestSchema,
   FileUploadInitiateRequestSchema,
   type HexString,
-  type MultipartFileRef,
   type UnixMs,
   type UUID,
 } from '@zerolink/shared';
+import {
+  Pq1FileCompleteSchema,
+  Pq1FileFetchResponseSchema,
+  Pq1FileInitiateSchema,
+} from '@zerolink/shared/pq1';
 import { computeCallerKey } from './commitTokens.ts';
+import { sha256Hex } from './crypto/bytes.ts';
 import { resolveFilePolicy, resolveInlineFilePlaintextBytes } from './file-policy.ts';
 import {
   buildMultipartChunkStorageKey,
   buildMultipartFileRef,
   buildMultipartFinalStorageKey,
   buildMultipartUploadCompletionMarkerKey,
+  type CompleteRequest,
   createFileDownloadToken,
   createFileUploadId,
   FILE_DOWNLOAD_TTL_MS,
@@ -25,6 +31,7 @@ import {
   makeFileUploadResponse,
   parseFileDownloadToken,
   parseFileUploadId,
+  type StoredFileRef,
 } from './file-storage.ts';
 import { isPq1, readJsonBody, readRequestBytesUpToLimit } from './request-body.ts';
 import type { Env } from './worker.ts';
@@ -41,6 +48,7 @@ interface MultipartCompletionMarkerContext {
   channelUuid: string;
   uploadId: string;
   uploadExpiresAt: number;
+  fileRefHash?: HexString;
   requestFingerprint: HexString;
 }
 
@@ -71,9 +79,8 @@ const fileUploadInitiateRateLimitWindows = new WeakMap<
   Map<string, { count: number; windowStart: number }>
 >();
 
-async function createMultipartCompletionFingerprint(
-  request: FileUploadCompleteRequest
-): Promise<HexString> {
+async function createMultipartCompletionFingerprint(request: CompleteRequest): Promise<HexString> {
+  if (isPq1(request)) return computeIntentHash(request);
   const canonicalRequest = JSON.stringify({
     uploadId: request.uploadId,
     baseIv: request.baseIv,
@@ -136,6 +143,7 @@ function multipartCompletionMarkerMetadata(
     uploadId: context.uploadId,
     expiresAt: String(context.uploadExpiresAt),
     completionState: state,
+    ...(context.fileRefHash ? { fileRefHash: context.fileRefHash } : {}),
     requestFingerprint: context.requestFingerprint,
     leaseExpiresAt: String(leaseExpiresAt),
   };
@@ -324,7 +332,7 @@ function enforceFileUploadInitiateRateLimit(env: Env, subject: string, now: numb
 
 interface FilePayloadLookupSuccess {
   expiresAt: number;
-  fileRef: MultipartFileRef;
+  fileRef: StoredFileRef;
   cipherVersion: number;
 }
 
@@ -357,7 +365,7 @@ async function forwardFilePayloadLookup(env: Env, uuid: string): Promise<FilePay
   const payload = (await response.json().catch(() => null)) as {
     ok?: boolean;
     code?: string;
-    fileRef?: MultipartFileRef;
+    fileRef?: StoredFileRef;
     payloadTransport?: string;
     cipherVersion?: number;
   } | null;
@@ -374,6 +382,8 @@ async function forwardFilePayloadLookup(env: Env, uuid: string): Promise<FilePay
       },
     };
   }
+  if (isPq1(payload) !== isPq1(payload.fileRef))
+    return { ok: false, error: { code: 'CRYPTO_SUITE_MISMATCH', status: 409 } };
   if (payload.payloadTransport !== 'multipart' || !payload.fileRef) {
     return {
       ok: false,
@@ -409,7 +419,7 @@ function channelExpiry(response: Response) {
   return Number.isSafeInteger(expiry) && expiry > 0 ? expiry : 0;
 }
 
-async function uploadAccess(env: Env, uuid: string): Promise<number | Response> {
+async function uploadAccess(env: Env, uuid: string, pq1: boolean): Promise<number | Response> {
   const durableObjectId = env.SECRET_VAULT.idFromName(uuid);
   const stub = env.SECRET_VAULT.get(durableObjectId);
   const response = await stub.fetch('https://secret-vault.internal/get_public_state', {
@@ -428,7 +438,7 @@ async function uploadAccess(env: Env, uuid: string): Promise<number | Response> 
   const expiry = channelExpiry(response);
   if (Date.now() >= expiry) return errorResponse('NOT_FOUND', 404);
   const status = await response.json();
-  if (isPq1(status)) return errorResponse('CRYPTO_SUITE_MISMATCH', 409);
+  if (isPq1(status) !== pq1) return errorResponse('CRYPTO_SUITE_MISMATCH', 409);
   return expiry;
 }
 
@@ -438,8 +448,9 @@ export async function handleFileUploadInitiate(request: Request, env: Env): Prom
     return errorResponse('BAD_REQUEST', 400);
   }
 
-  if (isPq1(body)) return errorResponse('CRYPTO_SUITE_MISMATCH', 409);
-  const parsed = FileUploadInitiateRequestSchema.safeParse(body);
+  const parsed = (isPq1(body) ? Pq1FileInitiateSchema : FileUploadInitiateRequestSchema).safeParse(
+    body
+  );
   if (!parsed.success) {
     return errorResponse('BAD_REQUEST', 400);
   }
@@ -457,7 +468,7 @@ export async function handleFileUploadInitiate(request: Request, env: Env): Prom
   ) {
     return errorResponse('BAD_REQUEST', 400);
   }
-  const expiresAt = await uploadAccess(env, parsed.data.channelUuid);
+  const expiresAt = await uploadAccess(env, parsed.data.channelUuid, isPq1(parsed.data));
   if (typeof expiresAt !== 'number') return expiresAt;
 
   const now = Date.now() as UnixMs;
@@ -479,6 +490,7 @@ export async function handleFileUploadInitiate(request: Request, env: Env): Prom
 
   const uploadId = await createFileUploadId(env.COMMIT_TOKEN_SECRET, {
     v: '1',
+    ...(isPq1(parsed.data) ? { cryptoSuite: parsed.data.cryptoSuite } : {}),
     channelUuid: parsed.data.channelUuid,
     chunkCount: parsed.data.chunkCount,
     totalCiphertextBytes: parsed.data.totalCiphertextBytes,
@@ -488,7 +500,15 @@ export async function handleFileUploadInitiate(request: Request, env: Env): Prom
 
   if (Date.now() >= expiresAt) return errorResponse('NOT_FOUND', 404);
   return jsonResponse(
-    makeFileUploadResponse(uploadId, parsed.data.chunkCount, request.url, parsed.data.channelUuid),
+    {
+      ...makeFileUploadResponse(
+        uploadId,
+        parsed.data.chunkCount,
+        request.url,
+        parsed.data.channelUuid
+      ),
+      ...(isPq1(parsed.data) ? { cryptoSuite: parsed.data.cryptoSuite } : {}),
+    },
     200
   );
 }
@@ -509,7 +529,7 @@ export async function handleFileChunkUpload(
     return errorResponse('BAD_REQUEST', 400);
   }
 
-  const access = await uploadAccess(env, uploadSession.channelUuid);
+  const access = await uploadAccess(env, uploadSession.channelUuid, isPq1(uploadSession));
   if (access instanceof Response && access.status === 404) return access;
   if (Number(uploadSession.expiresAt) <= Date.now()) return errorResponse('BAD_REQUEST', 400);
   if (typeof access !== 'number') return access;
@@ -575,8 +595,9 @@ export async function handleFileUploadComplete(request: Request, env: Env): Prom
     return errorResponse('BAD_REQUEST', 400);
   }
 
-  if (isPq1(body)) return errorResponse('CRYPTO_SUITE_MISMATCH', 409);
-  const parsed = FileUploadCompleteRequestSchema.safeParse(body);
+  const parsed = (isPq1(body) ? Pq1FileCompleteSchema : FileUploadCompleteRequestSchema).safeParse(
+    body
+  );
   if (!parsed.success) {
     return errorResponse('BAD_REQUEST', 400);
   }
@@ -585,12 +606,16 @@ export async function handleFileUploadComplete(request: Request, env: Env): Prom
   if (!uploadSession) {
     return errorResponse('BAD_REQUEST', 400);
   }
-  const access = await uploadAccess(env, uploadSession.channelUuid);
+  const access = await uploadAccess(env, uploadSession.channelUuid, isPq1(uploadSession));
   if (access instanceof Response && access.status === 404) return access;
   if (Number(uploadSession.expiresAt) <= Date.now()) return errorResponse('BAD_REQUEST', 400);
   if (typeof access !== 'number') return access;
   const expiresAt = Math.min(access, uploadSession.expiresAt);
 
+  if (isPq1(parsed.data) !== isPq1(uploadSession))
+    return errorResponse('CRYPTO_SUITE_MISMATCH', 409);
+  if (isPq1(parsed.data) && parsed.data.channelUuid !== uploadSession.channelUuid)
+    return errorResponse('BAD_REQUEST', 400);
   const policy = resolveFilePolicy(env);
   if (parsed.data.chunkSizeBytes !== policy.chunkSizeBytes) {
     return errorResponse('BAD_REQUEST', 400);
@@ -762,6 +787,11 @@ export async function handleFileUploadComplete(request: Request, env: Env): Prom
       }
 
       const bytes = await sourceObject.arrayBuffer();
+      if (
+        isPq1(uploadSession) &&
+        (await sha256Hex([new Uint8Array(bytes)])) !== chunk.ciphertextHash
+      )
+        throw new MultipartCompletionError('BAD_REQUEST', 400, 'chunk hash mismatch');
       if (Date.now() >= expiresAt) return errorResponse('NOT_FOUND', 404);
       await env.FILE_BUCKET.put(chunk.storageKey, bytes, {
         httpMetadata: {
@@ -776,6 +806,11 @@ export async function handleFileUploadComplete(request: Request, env: Env): Prom
       });
     }
 
+    if (Date.now() >= expiresAt) return errorResponse('NOT_FOUND', 404);
+    if (isPq1(parsed.data))
+      markerContext.fileRefHash = await computeIntentHash({
+        ...buildMultipartFileRef(uploadSession, parsed.data, resolvedChunks),
+      });
     if (Date.now() >= expiresAt) return errorResponse('NOT_FOUND', 404);
     const completedMarker = await transitionMultipartCompletionMarker(
       env.FILE_BUCKET,
@@ -819,7 +854,13 @@ export async function handleFileFetch(env: Env, uuid: string): Promise<Response>
   }
 
   const now = Date.now() as UnixMs;
-  const response = FileFetchResponseSchema.parse({
+  const suite = isPq1(filePayload.data.fileRef)
+    ? { cryptoSuite: filePayload.data.fileRef.cryptoSuite }
+    : {};
+  const response = (
+    isPq1(filePayload.data.fileRef) ? Pq1FileFetchResponseSchema : FileFetchResponseSchema
+  ).parse({
+    ...suite,
     ok: true,
     chunks: await Promise.all(
       filePayload.data.fileRef.chunks.map(async (chunk) => ({
@@ -828,6 +869,7 @@ export async function handleFileFetch(env: Env, uuid: string): Promise<Response>
           env.COMMIT_TOKEN_SECRET,
           {
             v: '2',
+            ...suite,
             channelUuid: uuid as UUID,
             version: filePayload.data.cipherVersion,
             index: chunk.index,
@@ -873,6 +915,7 @@ export async function handleFileDownload(
   const filePayload = await forwardFilePayloadLookup(env, uuid);
   if (
     !filePayload.ok ||
+    isPq1(downloadSession) !== isPq1(filePayload.data.fileRef) ||
     (downloadSession.v === '2' && filePayload.data.cipherVersion !== downloadSession.version)
   ) {
     return errorResponse('NOT_FOUND', 404);

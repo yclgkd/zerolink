@@ -293,6 +293,7 @@ export async function handleGetFilePayload(vc: VaultContext): Promise<Response> 
       {
         ok: true,
         payloadTransport: 'multipart',
+        ...(isPq1(record) ? { cryptoSuite: record.cryptoSuite } : {}),
         fileRef: payload.fileRef,
         receiverPubFpr: receiverFingerprint(record.receiver),
         cipherVersion: record.version - 1,
