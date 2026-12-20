@@ -2,7 +2,7 @@
 
 import 'fake-indexeddb/auto';
 
-import { ARGON2ID, type LockBeginResponse } from '@zerolink/shared';
+import { ARGON2ID, CRYPTO_SUITE, type LockBeginResponse } from '@zerolink/shared';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 vi.mock('../crypto/webauthn', async () => {
@@ -97,6 +97,20 @@ describe('crypto orchestrator – lockChannel', () => {
     expect(useLockStore.getState().passphrase).toBe('');
     expect(useLockStore.getState().safetyCode).not.toBeNull();
     expect(vi.mocked(apiClient.lockCommit)).toHaveBeenCalledTimes(1);
+  });
+
+  it('rejects a pq1 request passed to the legacy lock entry point', async () => {
+    const { orchestrator, apiClient } = createOrchestrator();
+    const request = {
+      uuid: VALID_UUID,
+      lockSecretB64u: VALID_LOCK_SECRET,
+      passphrase: 'Strong#Pass1234',
+      cryptoSuite: CRYPTO_SUITE.PQ1,
+    };
+    expect(await orchestrator.lockChannel(request)).toMatchObject({
+      error: { code: 'CRYPTO_SUITE_MISMATCH' },
+    });
+    expect(apiClient.lockBegin).not.toHaveBeenCalled();
   });
 
   it('returns INVALID_LOCK_SECRET without calling lockBegin', async () => {

@@ -3,6 +3,7 @@ import type {
   ChannelTtlMs,
   CipherBundle,
   CompoundBeginResponse,
+  CRYPTO_SUITE,
   DecryptedFilePayload,
   DecryptedSharePayload,
   DeleteIntent,
@@ -14,10 +15,10 @@ import type {
   WrappedPrivateKey,
 } from '@zerolink/shared';
 import type { Argon2idKdfParams } from '@zerolink/shared/crypto/kdf';
-
+import type { Pq1BeginSchema, Pq1LockCommitSchema } from '@zerolink/shared/pq1';
 import type { ApiClient } from '../api/client';
 import type { useCreateStore, useDecryptStore, useDeliverStore, useLockStore } from '../stores';
-import type { ReceiverKeyStorage } from './storage';
+import type { Pq1ReceiverKeyStorage, ReceiverKeyStorage } from './storage';
 
 export type CreateStore = typeof useCreateStore;
 export type LockStore = typeof useLockStore;
@@ -37,6 +38,9 @@ export type CryptoOrchestratorErrorCode =
   | 'MISSING_LOCK_CHALLENGE'
   | 'MISSING_RECEIVER_IDENTITY'
   | 'KEY_STORAGE_ERROR'
+  | 'KEM_UNAVAILABLE'
+  | 'LOCK_PENDING'
+  | 'CRYPTO_SUITE_MISMATCH'
   | 'PASSPHRASE_REQUIRED'
   | 'CHANNEL_NOT_DELIVERED'
   | 'INTEGRITY_MISMATCH'
@@ -111,8 +115,27 @@ export interface CreateChannelOutput {
 }
 
 /**
- * Input for the lockChannel flow.
+ * The pq1 route requires both original link pins.
  */
+export interface Pq1LockInput {
+  cryptoSuite: typeof CRYPTO_SUITE.PQ1;
+  uuid: string;
+  lockSecretB64u: string;
+  senderAuthFpr: string;
+  passphrase: string;
+}
+
+// The transport must bound response sizes and preserve raw JSON for duplicate-field checks.
+export interface Pq1LockDeps {
+  transport: {
+    lockBegin(request: ReturnType<typeof Pq1BeginSchema.parse>): Promise<Response>;
+    lockCommit(request: ReturnType<typeof Pq1LockCommitSchema.parse>): Promise<Response>;
+    publicStatus(uuid: string): Promise<Response>;
+  };
+  storage: Pq1ReceiverKeyStorage;
+  now: () => number;
+}
+
 export interface LockChannelInput {
   uuid: string;
   lockSecretB64u: string;

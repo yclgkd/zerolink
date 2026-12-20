@@ -20,7 +20,8 @@ import {
 import { pq1ReceiverFingerprint, pq1TextAad } from '@zerolink/shared/pq1';
 import vectors from '../../../../protocol-fixtures/pq1.json';
 import { verifyPq1Vectors } from '../../../shared/src/__tests__/helpers/pq1-vectors';
-import { createPq1ReceiverKey, recoverPq1ReceiverKey } from '../../src/crypto/pq1-keys';
+import { executePq1Lock, reconcilePq1Lock } from '../../src/crypto/orchestrator-pq1-lock';
+import { recoverPq1ReceiverKey } from '../../src/crypto/pq1-keys';
 
 import { createPq1ReceiverKeyStorage } from '../../src/crypto/storage';
 
@@ -46,31 +47,93 @@ async function store() {
   return record;
 }
 
-async function generate(abort = false) {
-  const { receiverPubRaw, record } = await createPq1ReceiverKey(
-    uuid,
-    vectors.senderAuthFpr,
-    passphrase,
-    Date.now()
-  );
-  if (abort) {
-    const add = IDBObjectStore.prototype.add;
-    IDBObjectStore.prototype.add = function (value) {
-      const request = add.call(this, value);
-      request.addEventListener('success', () => this.transaction.abort());
-      return request;
-    };
-    try {
-      await storage.reserve(record);
-    } finally {
-      IDBObjectStore.prototype.add = add;
+// Simulate a committed lock whose reply and first status request are lost.
+// Only the public key is passed between the isolated browser processes.
+async function lock() {
+  let publicKey = '';
+  let begins = 0;
+  const result = await executePq1Lock(
+    {
+      storage,
+      now: Date.now,
+      transport: {
+        async lockBegin() {
+          begins++;
+          return Response.json({
+            ok: true,
+            cryptoSuite: suite,
+            lockChallenge: {
+              id: vectors.text.lock.lockChallengeId,
+              challenge: vectors.text.lock.lockChallenge,
+              expiresAt: Date.now() + 60000,
+            },
+          });
+        },
+        async lockCommit(request) {
+          publicKey = request.receiverPubRaw;
+          throw new Error('Lost response');
+        },
+        async publicStatus() {
+          throw new Error('Offline');
+        },
+      },
+    },
+    {
+      uuid,
+      cryptoSuite: suite,
+      senderAuthFpr: vectors.senderAuthFpr,
+      lockSecretB64u: vectors.text.lock.lockSecret,
+      passphrase,
     }
-  } else {
-    await storage.checkWritable();
-    await storage.reserve(record);
+  );
+  if (result.ok) throw new Error('Unexpected confirmation');
+  return { code: result.error.code, publicKey, begins };
+}
+
+async function confirm(publicKey: string) {
+  const receiverPubFpr = await pq1ReceiverFingerprint(publicKey);
+  check((await store()).state === 'pending');
+  const result = await reconcilePq1Lock(
+    {
+      storage,
+      transport: {
+        async publicStatus(id) {
+          check(uuid === id);
+          return Response.json({
+            ok: true,
+            cryptoSuite: suite,
+            receiverPubFpr,
+            state: 'locked',
+            securityProfile: 'quick',
+            adminMode: 'password',
+            version: 1,
+          });
+        },
+      },
+    },
+    uuid
+  );
+  check(result.ok && (await store()).state === 'confirmed');
+}
+
+async function abortReservation() {
+  const add = IDBObjectStore.prototype.add;
+  IDBObjectStore.prototype.add = function (value) {
+    const request = add.call(this, value);
+    if (value.uuid === uuid) request.addEventListener('success', () => this.transaction.abort());
+    return request;
+  };
+  try {
+    const result = await lock();
+    check(
+      result.code === 'KEY_STORAGE_ERROR' &&
+        result.begins === 1 &&
+        !result.publicKey &&
+        !(await storage.load(uuid))
+    );
+  } finally {
+    IDBObjectStore.prototype.add = add;
   }
-  await recover();
-  return receiverPubRaw;
 }
 
 async function send(publicKey: string) {
@@ -219,7 +282,9 @@ async function mlKemOnly() {
 const probe = {
   supportsNativeXWing,
   mlKemOnly,
-  generate,
+  lock,
+  confirm,
+  abortReservation,
   send,
   receive,
   negative,
