@@ -6,6 +6,11 @@ import (
 	"time"
 )
 
+const (
+	CryptoSuiteRSA = "RSA-OAEP-256"
+	CryptoSuitePQ1 = "MLKEM768-X25519"
+)
+
 type ChannelState string
 
 const (
@@ -55,6 +60,8 @@ var (
 )
 
 type Channel struct {
+	CryptoSuite         string
+	ReceiverPubRaw      *string
 	UUID                string
 	State               ChannelState
 	CreatedAt           time.Time
