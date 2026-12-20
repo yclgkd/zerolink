@@ -18,6 +18,13 @@ import {
   type UpdateIntent,
 } from '@zerolink/shared';
 import {
+  type Pq1UpdateIntent,
+  pq1ContentContext,
+  pq1DeleteChallenge,
+  pq1TextAad,
+  pq1UpdateChallenge,
+} from '@zerolink/shared/pq1';
+import {
   COMMIT_TOKEN_MODE,
   type CommitCookieKind,
   type CommitCookieSignal,
@@ -35,13 +42,14 @@ import {
 import { verifySoftkeySignature } from '../crypto/softkey.ts';
 import { verifyAssertion } from '../crypto/webauthn.ts';
 import { assertMultipartChunksExist, deleteMultipartChunks } from '../file-storage.ts';
+import { isPq1 } from '../request-body.ts';
 import {
   buildCommitCookieSignal,
   shouldClearCommitCookie,
   validateCommitToken,
   withCommitCookieSignalError,
 } from './SecretVaultCookies.ts';
-import { assertUuidMatch } from './SecretVaultHttp.ts';
+import { assertUuidMatch, normalizeAssertion } from './SecretVaultHttp.ts';
 import { buildRateLimitSubject, enforceRateLimit } from './SecretVaultRateLimit.ts';
 import { SecretVaultStateMachine } from './SecretVaultStateMachine.ts';
 import {
@@ -67,6 +75,7 @@ import {
 import { broadcastToWebSockets, buildStateChangedMessage } from './SecretVaultWebSocket.ts';
 
 interface BeginRequestContext {
+  pq1?: boolean;
   callerKey: Base64Url | undefined;
 }
 
@@ -92,10 +101,10 @@ function shouldDeletePreviousFileRef(
 // ---------------------------------------------------------------------------
 
 async function validateCipherBundle(
-  intent: UpdateIntent,
+  intent: UpdateIntent | Pq1UpdateIntent,
   lockedReceiverPubFpr: HexString
 ): Promise<void> {
-  if (!intent.cipherBundle) {
+  if (!('cipherBundle' in intent) || !intent.cipherBundle) {
     throw new StateTransitionError('CIPHER_BUNDLE_INVALID', 'cipherBundle is required');
   }
 
@@ -119,11 +128,23 @@ async function validateCipherBundle(
   }
 
   const expectedAad = encodeBase64Url(
-    buildCipherBundleAadBytes({
-      uuid: intent.uuid,
-      version: intent.version,
-      receiverPubFpr: lockedReceiverPubFpr,
-    })
+    isPq1(cipherBundle)
+      ? pq1TextAad(
+          await pq1ContentContext(
+            {
+              uuid: intent.uuid,
+              version: intent.version,
+              receiverPubFpr: lockedReceiverPubFpr,
+              payloadKind: 'text',
+            },
+            cipherBundle
+          )
+        )
+      : buildCipherBundleAadBytes({
+          uuid: intent.uuid,
+          version: intent.version,
+          receiverPubFpr: lockedReceiverPubFpr,
+        })
   );
   if (!constantTimeEqual(cipherBundle.aad, expectedAad)) {
     throw new StateTransitionError(
@@ -178,10 +199,11 @@ async function validateMultipartFileRef(vc: VaultContext, intent: UpdateIntent):
 // ---------------------------------------------------------------------------
 
 function buildUpdateDeliveryProof(
-  intent: UpdateIntent,
+  intent: UpdateIntent | Pq1UpdateIntent,
   params: CompoundCommitParams
 ): StoredUpdateDeliveryProof {
   const meta = {
+    ...(isPq1(intent) ? { cryptoSuite: intent.cryptoSuite } : {}),
     version: intent.version,
     timestamp: intent.timestamp,
     nonce: intent.nonce,
@@ -228,6 +250,7 @@ export async function beginCompoundChallengeInternal(
     }>;
     receiverPubFpr?: HexString;
     receiverPubJwk?: RSAPublicKeyJWK;
+    receiverPubRaw?: Base64Url;
     currentVersion: number;
     securityProfile: VaultRecord['securityProfile'];
     adminMode: VaultRecord['adminMode'];
@@ -236,7 +259,7 @@ export async function beginCompoundChallengeInternal(
 }> {
   return vc.ctx.blockConcurrencyWhile(async () => {
     const record = await loadActiveRecord(vc, now);
-    assertSuite(record, false);
+    assertSuite(record, context.pq1 === true);
     assertUuidMatch(record.uuid, uuid);
 
     const existingChallenge =
@@ -289,6 +312,7 @@ export async function beginCompoundChallengeInternal(
       currentVersion: number;
       receiverPubFpr?: HexString;
       receiverPubJwk?: RSAPublicKeyJWK;
+      receiverPubRaw?: Base64Url;
       securityProfile: VaultRecord['securityProfile'];
       adminMode: VaultRecord['adminMode'];
     } = {
@@ -315,6 +339,7 @@ export async function beginCompoundChallengeInternal(
     if (record.receiver) {
       response.receiverPubFpr = receiverFingerprint(record.receiver);
       if ('pubJwk' in record.receiver) response.receiverPubJwk = record.receiver.pubJwk;
+      else response.receiverPubRaw = record.receiver.receiverPubRaw;
     }
 
     const commitCookieSignal = await buildCommitCookieSignal(
@@ -340,7 +365,7 @@ export async function commitCompoundInternal(
 ): Promise<{ commitCookieSignal?: CommitCookieSignal }> {
   await vc.ctx.blockConcurrencyWhile(async () => {
     const record = await loadActiveRecord(vc, now);
-    assertSuite(record, false);
+    assertSuite(record, isPq1(params));
     const previousFileRef = record.fileRef;
     assertUuidMatch(record.uuid, params.uuid);
 
@@ -440,7 +465,9 @@ export async function commitCompoundInternal(
         );
       }
 
-      if (intent.fileRef) {
+      if (isPq1(intent) && intent.payloadKind === 'file')
+        throw new StateTransitionError('CIPHER_BUNDLE_INVALID', 'pq1 file uploads unavailable');
+      if ('fileRef' in intent && intent.fileRef && !isPq1(intent)) {
         await validateMultipartFileRef(vc, intent);
       } else {
         await validateCipherBundle(intent, receiverFingerprint(record.receiver));
@@ -458,8 +485,11 @@ export async function commitCompoundInternal(
       })
     );
 
-    const expectedChallenge =
-      intent.op === 'update'
+    const expectedChallenge = isPq1(record)
+      ? intent.op === 'update'
+        ? await pq1UpdateChallenge(record.uuid, params.intentHash)
+        : await pq1DeleteChallenge(record.uuid, params.intentHash, challenge.id, challenge.seed)
+      : intent.op === 'update'
         ? await deriveUpdateProofChallengeB64u({
             uuid: record.uuid,
             intentHash: params.intentHash,
@@ -501,10 +531,7 @@ export async function commitCompoundInternal(
         throw new StateTransitionError('ASSERTION_INVALID', verifyResult.error);
       }
     } else {
-      if (
-        'adminMode' in params &&
-        (params.adminMode === 'softkey' || params.adminMode === 'password')
-      ) {
+      if (!('assertion' in params)) {
         throw new StateTransitionError(
           'ASSERTION_INVALID',
           'webauthn commit payload required for webauthn channel'
@@ -512,8 +539,7 @@ export async function commitCompoundInternal(
       }
 
       const verifyResult = await verifyAssertion({
-        // biome-ignore lint/suspicious/noExplicitAny: narrowing union after password/softkey guard
-        assertion: (params as any).assertion,
+        assertion: normalizeAssertion(params.assertion),
         expectedChallenge,
         storedCredential: record.adminCredential as StoredCredential,
         rpId: vc.env.RP_ID,
@@ -549,8 +575,12 @@ export async function commitCompoundInternal(
       intent.expireAt !== null ? intent.expireAt : asUnixMs(record.createdAt + record.ttl);
 
     const nextRecord = new SecretVaultStateMachine(record).commitDelivery({
-      ...(intent.cipherBundle ? { cipherBundle: intent.cipherBundle } : {}),
-      ...(intent.fileRef ? { fileRef: intent.fileRef } : {}),
+      ...('cipherBundle' in intent && intent.cipherBundle
+        ? { cipherBundle: intent.cipherBundle }
+        : {}),
+      ...('fileRef' in intent && intent.fileRef && !isPq1(intent)
+        ? { fileRef: intent.fileRef }
+        : {}),
       ...(updateDeliveryProof ? { updateDeliveryProof } : {}),
       deliveredAt: intent.timestamp,
       expiresAt: deliveryExpiresAt,
@@ -589,8 +619,7 @@ export async function commitCompoundInternal(
       await deleteMultipartChunks(vc.env.FILE_BUCKET, previousFileRef).catch((error: unknown) => {
         // biome-ignore lint/suspicious/noConsole: best-effort cleanup failure should be visible in worker logs
         console.error('failed to delete superseded multipart chunks', {
-          uuid: record.uuid,
-          error,
+          errorType: error instanceof Error ? error.name : 'unknown',
         });
       });
     }

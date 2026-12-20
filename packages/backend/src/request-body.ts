@@ -1,5 +1,9 @@
-import { CRYPTO_SUITE } from '@zerolink/shared';
-import { parseChannelJson } from '@zerolink/shared/pq1';
+import {
+  CompoundCommitRequestSchema,
+  CRYPTO_SUITE,
+  SoftkeyCompoundCommitRequestSchema,
+} from '@zerolink/shared';
+import { Pq1CompoundCommitSchema, parseChannelJson } from '@zerolink/shared/pq1';
 
 export function isPq1(value: unknown): value is { cryptoSuite: typeof CRYPTO_SUITE.PQ1 } {
   return (
@@ -94,4 +98,12 @@ export async function readJsonBody(
   } catch {
     return null;
   }
+}
+
+export function parseCompoundCommit(value: unknown) {
+  if (isPq1(value)) return Pq1CompoundCommitSchema.safeParse(value).data;
+  return (
+    SoftkeyCompoundCommitRequestSchema.safeParse(value).data ??
+    CompoundCommitRequestSchema.safeParse(value).data
+  );
 }
