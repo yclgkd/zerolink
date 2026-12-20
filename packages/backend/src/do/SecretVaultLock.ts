@@ -35,6 +35,7 @@ import { buildRateLimitSubject, enforceRateLimit } from './SecretVaultRateLimit.
 import { SecretVaultStateMachine } from './SecretVaultStateMachine.ts';
 import {
   assertSuite,
+  checkLive,
   loadActiveRecord,
   saveRecord,
   scheduleNextAlarm,
@@ -53,6 +54,7 @@ const LEGACY_LOCK_CHALLENGE_KEY_PREFIX = 'lock_challenge:' as const;
 
 interface BeginRequestContext {
   pq1?: boolean;
+  clock?: () => number;
   callerKey: Base64Url | undefined;
 }
 
@@ -142,7 +144,7 @@ export async function beginLockChallengeInternal(
   commitCookieSignal?: CommitCookieSignal;
 }> {
   return vc.ctx.blockConcurrencyWhile(async () => {
-    const record = await loadActiveRecord(vc, now);
+    const record = await loadActiveRecord(vc, context.clock ? undefined : now);
     assertSuite(record, context.pq1 === true);
     assertWaitingState(record);
     assertUuidMatch(record.uuid, uuid);
@@ -152,7 +154,10 @@ export async function beginLockChallengeInternal(
       existingChallenge &&
       existingChallenge.consumedAt === undefined &&
       existingChallenge.expiresAt > now
-        ? existingChallenge
+        ? {
+            ...existingChallenge,
+            expiresAt: asUnixMs(Math.min(existingChallenge.expiresAt, record.expiresAt)),
+          }
         : null;
 
     if (activeChallenge) {
@@ -164,6 +169,7 @@ export async function beginLockChallengeInternal(
         context.callerKey
       );
 
+      checkLive(record, context.clock?.() ?? now, activeChallenge);
       return {
         lockChallenge: {
           id: activeChallenge.id,
@@ -188,7 +194,7 @@ export async function beginLockChallengeInternal(
     const id = encodeBase64Url(cryptoApi.getRandomValues(new Uint8Array(LOCK_CHALLENGE_ID_BYTES)));
     const challenge = encodeBase64Url(cryptoApi.getRandomValues(new Uint8Array(CHALLENGE_BYTES)));
     const issuedAt = asUnixMs(now);
-    const expiresAt = asUnixMs(now + CHALLENGE_TTL_MS);
+    const expiresAt = asUnixMs(Math.min(now + CHALLENGE_TTL_MS, record.expiresAt));
     const stored: StoredLockChallenge = context.callerKey
       ? {
           id,
@@ -208,6 +214,7 @@ export async function beginLockChallengeInternal(
       context.callerKey
     );
 
+    checkLive(record, context.clock?.() ?? now, stored);
     return {
       lockChallenge: {
         id: stored.id,
@@ -226,7 +233,7 @@ export async function commitLockChallengeInternal(
   context: CommitRequestContext = { callerKey: undefined, commitToken: undefined }
 ): Promise<{ commitCookieSignal?: CommitCookieSignal }> {
   await vc.ctx.blockConcurrencyWhile(async () => {
-    const record = await loadActiveRecord(vc, now);
+    const record = await loadActiveRecord(vc, context.clock ? undefined : now);
     const { uuid, lockChallengeId, receiverPubFpr, lockProof } = params;
     const pq1 = 'receiverPubRaw' in params;
     assertSuite(record, pq1);
@@ -336,6 +343,7 @@ export async function commitLockChallengeInternal(
       );
     }
 
+    checkLive(record, context.clock?.() ?? now, challenge);
     await saveResolvedLockChallenge(vc, {
       location,
       challenge: {
@@ -344,10 +352,12 @@ export async function commitLockChallengeInternal(
       },
     });
     const nextRecord = new SecretVaultStateMachine(record).commitLock(params);
+    checkLive(record, context.clock?.() ?? now, challenge);
     await saveRecord(vc, nextRecord);
-    await scheduleNextAlarm(vc, now);
+    await scheduleNextAlarm(vc, context.clock?.() ?? now);
 
     // Broadcast LOCKED state to connected clients (e.g., sender's ManagePage)
+    checkLive(nextRecord, context.clock?.() ?? now);
     broadcastToWebSockets(vc.ctx, buildStateChangedMessage(nextRecord));
   });
 
