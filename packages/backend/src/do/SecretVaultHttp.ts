@@ -1,4 +1,4 @@
-import type { AssertionJSON, ChannelRecord } from '@zerolink/shared';
+import type { AssertionJSON } from '@zerolink/shared';
 import { CHANNEL_STATE } from '@zerolink/shared';
 import { RequestBodyTooLargeError, readJsonBody as readLimitedJsonBody } from '../request-body.ts';
 import type {
@@ -6,6 +6,7 @@ import type {
   LooseAssertionJson,
   MethodNotAllowedResponse,
   StateTransitionErrorCode,
+  VaultRecord,
 } from './SecretVaultTypes.ts';
 import { RateLimitError, StateTransitionError } from './SecretVaultTypes.ts';
 
@@ -274,7 +275,7 @@ export function mapStateTransitionError(error: StateTransitionError): Response {
 // State guard helpers
 // ---------------------------------------------------------------------------
 
-export function assertNonTerminal(record: ChannelRecord): void {
+export function assertNonTerminal(record: VaultRecord): void {
   if (record.state === CHANNEL_STATE.DELETED || record.state === CHANNEL_STATE.EXPIRED) {
     throw new StateTransitionError(
       'TERMINAL_STATE',
@@ -283,7 +284,7 @@ export function assertNonTerminal(record: ChannelRecord): void {
   }
 }
 
-export function assertWaitingState(record: ChannelRecord): void {
+export function assertWaitingState(record: VaultRecord): void {
   if (record.state === CHANNEL_STATE.DELETED || record.state === CHANNEL_STATE.EXPIRED) {
     throw new StateTransitionError(
       'TERMINAL_STATE',

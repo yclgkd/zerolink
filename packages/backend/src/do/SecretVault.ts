@@ -4,7 +4,6 @@ import {
   CHALLENGE_BYTES,
   CHANNEL_STATE,
   CHANNEL_TTL_MS,
-  type ChannelRecord,
   type CompoundChallenge,
   CRYPTO_SUITE,
   CreateBeginRequestSchema,
@@ -54,6 +53,7 @@ import {
   shouldPurgeRecord,
   tryLoadActiveRecord,
 } from './SecretVaultStorage.ts';
+import type { VaultRecord } from './SecretVaultTypes.ts';
 import {
   acceptWebSocket,
   handleWebSocketClose,
@@ -237,25 +237,25 @@ export class SecretVault implements VaultContext {
     });
   }
 
-  async initialize(record: ChannelRecord): Promise<ChannelRecord> {
+  async initialize(record: VaultRecord): Promise<VaultRecord> {
     await saveRecord(this, record);
     await scheduleNextAlarm(this, Number(record.createdAt));
     return record;
   }
 
-  async getRecord(): Promise<ChannelRecord> {
+  async getRecord(): Promise<VaultRecord> {
     return loadActiveRecord(this);
   }
 
-  async commitLock(params: CommitLockParams): Promise<ChannelRecord> {
+  async commitLock(params: CommitLockParams): Promise<VaultRecord> {
     return this.applyTransition((machine) => machine.commitLock(params));
   }
 
-  async commitDelivery(params: CommitDeliveryParams): Promise<ChannelRecord> {
+  async commitDelivery(params: CommitDeliveryParams): Promise<VaultRecord> {
     return this.applyTransition((machine) => machine.commitDelivery(params));
   }
 
-  async commitDelete(): Promise<ChannelRecord> {
+  async commitDelete(): Promise<VaultRecord> {
     return this.ctx.blockConcurrencyWhile(async () => {
       const current = await loadActiveRecord(this);
       const next = new SecretVaultStateMachine(current).commitDelete();
@@ -264,7 +264,7 @@ export class SecretVault implements VaultContext {
     });
   }
 
-  async expire(): Promise<ChannelRecord> {
+  async expire(): Promise<VaultRecord> {
     return this.ctx.blockConcurrencyWhile(async () => {
       const current = await loadActiveRecord(this);
       const next = new SecretVaultStateMachine(current).expire();
@@ -275,9 +275,9 @@ export class SecretVault implements VaultContext {
 
   async beginCreate(
     uuid: string,
-    securityProfile: ChannelRecord['securityProfile'],
+    securityProfile: VaultRecord['securityProfile'],
     now: number = Date.now(),
-    ttl: ChannelRecord['ttl'] = CHANNEL_TTL_MS.ONE_HOUR,
+    ttl: VaultRecord['ttl'] = CHANNEL_TTL_MS.ONE_HOUR,
     pq1 = false
   ): Promise<Record<string, unknown>> {
     return this.ctx.blockConcurrencyWhile(async () => {
@@ -286,7 +286,7 @@ export class SecretVault implements VaultContext {
         throw new StateTransitionError('INVALID_TRANSITION', 'channel already exists');
       }
 
-      const existing = await this.ctx.storage.get<ChannelRecord>(CHANNEL_RECORD_KEY);
+      const existing = await this.ctx.storage.get<VaultRecord>(CHANNEL_RECORD_KEY);
       if (existing) {
         if (shouldPurgeRecord(existing, now)) {
           await finalizeTerminalRecord(this, existing, now);
@@ -300,7 +300,7 @@ export class SecretVault implements VaultContext {
       const challenge = cryptoApi.getRandomValues(new Uint8Array(CHALLENGE_BYTES));
 
       const expiresAt = asUnixMs(now + ttl);
-      const record: ChannelRecord = {
+      const record: VaultRecord = {
         ...(pq1 ? { cryptoSuite: CRYPTO_SUITE.PQ1 } : {}),
         uuid: uuid as UUID,
         state: CHANNEL_STATE.WAITING,
@@ -436,7 +436,7 @@ export class SecretVault implements VaultContext {
         };
       }
 
-      const updatedRecord: ChannelRecord = {
+      const updatedRecord: VaultRecord = {
         ...record,
         adminMode: params.adminMode,
         adminCredential,
@@ -463,8 +463,8 @@ export class SecretVault implements VaultContext {
     receiverPubFpr?: HexString;
     receiverPubJwk?: RSAPublicKeyJWK;
     currentVersion: number;
-    securityProfile: ChannelRecord['securityProfile'];
-    adminMode: ChannelRecord['adminMode'];
+    securityProfile: VaultRecord['securityProfile'];
+    adminMode: VaultRecord['adminMode'];
   }> {
     const { response } = await beginCompoundChallengeInternal(this, uuid, now, context);
     return response;
@@ -515,8 +515,8 @@ export class SecretVault implements VaultContext {
   }
 
   private async applyTransition(
-    transition: (machine: SecretVaultStateMachine) => ChannelRecord
-  ): Promise<ChannelRecord> {
+    transition: (machine: SecretVaultStateMachine) => VaultRecord
+  ): Promise<VaultRecord> {
     return this.ctx.blockConcurrencyWhile(async () => {
       const current = await loadActiveRecord(this);
       const next = transition(new SecretVaultStateMachine(current));

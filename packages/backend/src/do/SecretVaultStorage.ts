@@ -1,14 +1,10 @@
-import {
-  CHANNEL_STATE,
-  type ChannelRecord,
-  CRYPTO_SUITE,
-  WS_CLOSE_CHANNEL_GONE,
-} from '@zerolink/shared';
+import { CHANNEL_STATE, CRYPTO_SUITE, WS_CLOSE_CHANNEL_GONE } from '@zerolink/shared';
 import { ActiveChannelSchema } from '@zerolink/shared/pq1';
 import { asUnixMs } from '../crypto/bytes.ts';
 import { deleteMultipartChunks } from '../file-storage.ts';
 import { isPq1 } from '../request-body.ts';
 import { type NonceAlarmState, reconcileNonceAlarmState } from './SecretVaultNonces.ts';
+import type { VaultRecord } from './SecretVaultTypes.ts';
 import {
   CHANNEL_RECORD_KEY,
   COMPOUND_CHALLENGE_KEY,
@@ -29,7 +25,7 @@ const LEGACY_LOCK_CHALLENGE_KEY_PREFIX = 'lock_challenge:' as const;
 // Record load/save helpers
 // ---------------------------------------------------------------------------
 
-function checkStoredSuite(record: ChannelRecord) {
+function checkStoredSuite(record: VaultRecord) {
   if (isPq1(record)) {
     if (
       record.lockKey === ''
@@ -63,15 +59,15 @@ function checkStoredSuite(record: ChannelRecord) {
   throw new StateTransitionError('CRYPTO_SUITE_MISMATCH', 'invalid stored suite');
 }
 
-export async function loadRecord(vc: VaultContext): Promise<ChannelRecord> {
-  const record = await vc.ctx.storage.get<ChannelRecord>(CHANNEL_RECORD_KEY);
+export async function loadRecord(vc: VaultContext): Promise<VaultRecord> {
+  const record = await vc.ctx.storage.get<VaultRecord>(CHANNEL_RECORD_KEY);
   if (!record) {
     throw new StateTransitionError('RECORD_NOT_FOUND', 'channel record not initialized');
   }
   return record;
 }
 
-export async function saveRecord(vc: VaultContext, record: ChannelRecord): Promise<void> {
+export async function saveRecord(vc: VaultContext, record: VaultRecord): Promise<void> {
   if (isPq1(record)) checkStoredSuite(record);
   await vc.ctx.storage.put(CHANNEL_RECORD_KEY, record);
 }
@@ -83,8 +79,8 @@ export async function saveRecord(vc: VaultContext, record: ChannelRecord): Promi
 export async function tryLoadActiveRecord(
   vc: VaultContext,
   now: number = Date.now()
-): Promise<ChannelRecord | undefined> {
-  const record = await vc.ctx.storage.get<ChannelRecord>(CHANNEL_RECORD_KEY);
+): Promise<VaultRecord | undefined> {
+  const record = await vc.ctx.storage.get<VaultRecord>(CHANNEL_RECORD_KEY);
   if (!record) {
     return undefined;
   }
@@ -98,7 +94,7 @@ export async function tryLoadActiveRecord(
   return undefined;
 }
 
-export function assertSuite(record: ChannelRecord, pq1: boolean) {
+export function assertSuite(record: VaultRecord, pq1: boolean) {
   if (isPq1(record) !== pq1)
     throw new StateTransitionError('CRYPTO_SUITE_MISMATCH', 'wrong channel suite');
 }
@@ -107,7 +103,7 @@ export async function loadActiveRecord(
   vc: VaultContext,
   now: number = Date.now(),
   allowPlaceholder = false
-): Promise<ChannelRecord> {
+): Promise<VaultRecord> {
   const record = await loadRecord(vc);
   if (!allowPlaceholder && record.lockKey === '')
     throw new StateTransitionError('RECORD_NOT_FOUND', 'creation pending');
@@ -124,12 +120,12 @@ export async function loadActiveRecord(
 // Record expiry helpers
 // ---------------------------------------------------------------------------
 
-export function recordExpiresAt(record: ChannelRecord): number | null {
+export function recordExpiresAt(record: VaultRecord): number | null {
   const expiresAt = Number(record.expiresAt);
   return Number.isFinite(expiresAt) ? expiresAt : null;
 }
 
-export function shouldPurgeRecord(record: ChannelRecord, now: number): boolean {
+export function shouldPurgeRecord(record: VaultRecord, now: number): boolean {
   const expiresAt = recordExpiresAt(record);
   return (
     record.state === CHANNEL_STATE.DELETED ||
@@ -139,7 +135,7 @@ export function shouldPurgeRecord(record: ChannelRecord, now: number): boolean {
   );
 }
 
-export function hasInvalidRecordExpiry(record: ChannelRecord): boolean {
+export function hasInvalidRecordExpiry(record: VaultRecord): boolean {
   return recordExpiresAt(record) === null;
 }
 
@@ -149,7 +145,7 @@ export function hasInvalidRecordExpiry(record: ChannelRecord): boolean {
 
 export async function finalizeTerminalRecord(
   vc: VaultContext,
-  record: ChannelRecord,
+  record: VaultRecord,
   now: number
 ): Promise<void> {
   if (hasInvalidRecordExpiry(record)) {
@@ -170,7 +166,7 @@ export async function finalizeTerminalState(
   uuid: string,
   reason: StoredTerminalTombstone['reason'],
   finalizedAt = asUnixMs(Date.now()),
-  fileRef?: ChannelRecord['fileRef']
+  fileRef?: VaultRecord['fileRef']
 ): Promise<void> {
   await deleteMultipartChunks(vc.env.FILE_BUCKET, fileRef);
   await purgeChannelStorage(vc);
@@ -184,8 +180,8 @@ export async function finalizeTerminalState(
 export async function purgeExpiredRecord(
   vc: VaultContext,
   now: number
-): Promise<{ purged: true } | { purged: false; record: ChannelRecord | undefined }> {
-  const record = await vc.ctx.storage.get<ChannelRecord>(CHANNEL_RECORD_KEY);
+): Promise<{ purged: true } | { purged: false; record: VaultRecord | undefined }> {
+  const record = await vc.ctx.storage.get<VaultRecord>(CHANNEL_RECORD_KEY);
   if (!record || !shouldPurgeRecord(record, now)) {
     return { purged: false, record };
   }
@@ -277,7 +273,7 @@ export function closeAllWebSockets(ctx: DurableObjectState, reason: string): voi
 // Alarm helpers (private to this module)
 // ---------------------------------------------------------------------------
 
-function getRecordAlarmAt(record: ChannelRecord, now: number): number | null {
+function getRecordAlarmAt(record: VaultRecord, now: number): number | null {
   const expiresAt = recordExpiresAt(record);
   if (expiresAt === null || expiresAt <= now) {
     return null;
@@ -299,7 +295,7 @@ function getEarlierAlarm(left: number | null, right: number | null): number | nu
 // Logging helpers (private to this module)
 // ---------------------------------------------------------------------------
 
-function logInvalidRecordExpiry(record: ChannelRecord): void {
+function logInvalidRecordExpiry(record: VaultRecord): void {
   // biome-ignore lint/suspicious/noConsole: intentional production diagnostics for alarm loops
   console.warn('[SecretVault] invalid_record_expiry', {
     expiresAtType: typeof record.expiresAt,

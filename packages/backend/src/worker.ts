@@ -12,8 +12,10 @@ import {
   CRYPTO_ERRORS,
   CRYPTO_POLICY_PATH,
   cryptoPolicyAt,
+  Pq1BeginSchema,
   Pq1CreateBeginSchema,
   Pq1CreateFinishSchema,
+  Pq1LockCommitSchema,
 } from '@zerolink/shared/pq1';
 import {
   buildCommitSetCookieHeaders,
@@ -348,8 +350,7 @@ async function handleLockBegin(
     return errorResponse('BAD_REQUEST', 400);
   }
 
-  if (isPq1(body)) return errorResponse('CRYPTO_SUITE_MISMATCH', 409);
-  const parsed = LockBeginRequestSchema.safeParse(body);
+  const parsed = (isPq1(body) ? Pq1BeginSchema : LockBeginRequestSchema).safeParse(body);
   if (!parsed.success) {
     return errorResponse('BAD_REQUEST', 400);
   }
@@ -371,8 +372,7 @@ async function handleLockCommit(
     return errorResponse('BAD_REQUEST', 400);
   }
 
-  if (isPq1(body)) return errorResponse('CRYPTO_SUITE_MISMATCH', 409);
-  const parsed = LockCommitRequestSchema.safeParse(body);
+  const parsed = (isPq1(body) ? Pq1LockCommitSchema : LockCommitRequestSchema).safeParse(body);
   if (!parsed.success) {
     return errorResponse('BAD_REQUEST', 400);
   }
