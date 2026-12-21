@@ -1353,3 +1353,18 @@ func TestAPIOptionsPreflightReturnsConfiguredCORSHeaders(t *testing.T) {
 		t.Fatalf("Access-Control-Allow-Methods = %q", res.Header().Get("Access-Control-Allow-Methods"))
 	}
 }
+
+func TestLimitMalformedJSONBeforeDecoding(t *testing.T) {
+	router := newTestRouter(stubChecker{}, stubProtocol{})
+	for i := 0; i <= jsonRequestLimit.maxRequests; i++ {
+		req := httptest.NewRequest(http.MethodPost, "/api/lock_commit/abcdefghijklmnopqrstu", strings.NewReader("{"))
+		res := httptest.NewRecorder()
+		router.ServeHTTP(res, req)
+		if i < jsonRequestLimit.maxRequests && res.Code != http.StatusBadRequest {
+			t.Fatalf("status %d before limit", res.Code)
+		}
+		if i == jsonRequestLimit.maxRequests && (res.Code != http.StatusTooManyRequests || res.Header().Get("Retry-After") == "") {
+			t.Fatalf("missing throttle: %d", res.Code)
+		}
+	}
+}
