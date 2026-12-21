@@ -119,6 +119,9 @@ func (intent ManageIntent) Validate() error {
 			return badRequest("invalid intent")
 		}
 		if intent.FileRef != nil {
+			if intent.FileRef.CryptoSuite != "" {
+				return badRequest("invalid intent")
+			}
 			if err := validateMultipartFileRef(*intent.FileRef); err != nil {
 				return badRequest("invalid intent")
 			}

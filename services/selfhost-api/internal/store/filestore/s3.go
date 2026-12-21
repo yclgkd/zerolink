@@ -24,8 +24,6 @@ import (
 )
 
 const (
-	defaultUploadURLTTL                    = 15 * time.Minute
-	defaultDownloadURLTTL                  = 5 * time.Minute
 	uploadCompletionLeaseDuration          = 5 * time.Minute
 	uploadCompletionCleanupTimeout         = 10 * time.Second
 	uploadCompletionMarkerAcquireAttempts  = 4
@@ -59,9 +57,10 @@ type uploadCompletionMarker struct {
 }
 
 type uploadCompletionMarkerAcquisition struct {
-	owned     bool
-	completed bool
-	etag      string
+	fileFingerprint string
+	owned           bool
+	completed       bool
+	etag            string
 }
 
 type FileStorageBackend string
@@ -82,6 +81,7 @@ type Config struct {
 }
 
 type FileUploadInitiateRequest struct {
+	CryptoSuite          string `json:"cryptoSuite,omitempty"`
 	ChannelUUID          string `json:"channelUuid"`
 	ChunkCount           int    `json:"chunkCount"`
 	TotalCiphertextBytes int64  `json:"totalCiphertextBytes"`
@@ -93,9 +93,10 @@ type FileUploadChunkTarget struct {
 }
 
 type FileUploadInitiateResponse struct {
-	OK       bool                    `json:"ok"`
-	UploadID string                  `json:"uploadId"`
-	Chunks   []FileUploadChunkTarget `json:"chunks"`
+	CryptoSuite string                  `json:"cryptoSuite,omitempty"`
+	OK          bool                    `json:"ok"`
+	UploadID    string                  `json:"uploadId"`
+	Chunks      []FileUploadChunkTarget `json:"chunks"`
 }
 
 type FileUploadCompleteChunk struct {
@@ -113,20 +114,28 @@ type MultipartFileRefChunk struct {
 }
 
 type MultipartFileRef struct {
+	CryptoSuite          string                  `json:"cryptoSuite,omitempty"`
 	StorageBackend       FileStorageBackend      `json:"storageBackend"`
 	ChunkSizeBytes       int64                   `json:"chunkSizeBytes"`
 	ChunkCount           int                     `json:"chunkCount"`
 	TotalPlaintextBytes  int64                   `json:"totalPlaintextBytes"`
 	TotalCiphertextBytes int64                   `json:"totalCiphertextBytes"`
 	BaseIV               string                  `json:"baseIv"`
-	EncContentKey        string                  `json:"encContentKey"`
+	EncContentKey        string                  `json:"encContentKey,omitempty"`
+	KEMCiphertext        string                  `json:"kemCiphertext,omitempty"`
+	KDFSalt              string                  `json:"kdfSalt,omitempty"`
 	Chunks               []MultipartFileRefChunk `json:"chunks"`
 }
 
 type FileUploadCompleteRequest struct {
+	ChannelUUID          string                    `json:"channelUuid,omitempty"`
+	ChunkCount           int                       `json:"chunkCount,omitempty"`
+	CryptoSuite          string                    `json:"cryptoSuite,omitempty"`
 	UploadID             string                    `json:"uploadId"`
 	BaseIV               string                    `json:"baseIv"`
-	EncContentKey        string                    `json:"encContentKey"`
+	EncContentKey        string                    `json:"encContentKey,omitempty"`
+	KEMCiphertext        string                    `json:"kemCiphertext,omitempty"`
+	KDFSalt              string                    `json:"kdfSalt,omitempty"`
 	ChunkSizeBytes       int64                     `json:"chunkSizeBytes"`
 	TotalPlaintextBytes  int64                     `json:"totalPlaintextBytes"`
 	TotalCiphertextBytes int64                     `json:"totalCiphertextBytes"`
@@ -134,8 +143,9 @@ type FileUploadCompleteRequest struct {
 }
 
 type FileUploadCompleteResponse struct {
-	OK      bool             `json:"ok"`
-	FileRef MultipartFileRef `json:"fileRef"`
+	CryptoSuite string           `json:"cryptoSuite,omitempty"`
+	OK          bool             `json:"ok"`
+	FileRef     MultipartFileRef `json:"fileRef"`
 }
 
 type FileDownloadChunkTarget struct {
@@ -144,8 +154,9 @@ type FileDownloadChunkTarget struct {
 }
 
 type FileFetchResponse struct {
-	OK     bool                      `json:"ok"`
-	Chunks []FileDownloadChunkTarget `json:"chunks"`
+	CryptoSuite string                    `json:"cryptoSuite,omitempty"`
+	OK          bool                      `json:"ok"`
+	Chunks      []FileDownloadChunkTarget `json:"chunks"`
 }
 
 type ChunkObject struct {
@@ -216,8 +227,12 @@ func NewUploadID() (string, error) {
 
 func (s *Store) Initiate(ctx context.Context, uploadID string, chunkCount int) error {
 	_ = ctx
-	if err := validateUploadID(uploadID); err != nil {
+	_, session, err := uploadStorageID(uploadID)
+	if err != nil {
 		return err
+	}
+	if session.CryptoSuite == CryptoSuitePQ1 && session.ChunkCount != chunkCount {
+		return errors.New("chunkCount does not match upload session")
 	}
 	if chunkCount <= 0 {
 		return errors.New("chunkCount must be positive")
@@ -226,11 +241,12 @@ func (s *Store) Initiate(ctx context.Context, uploadID string, chunkCount int) e
 }
 
 func (s *Store) PutChunk(ctx context.Context, uploadID string, index int, body io.Reader, size int64) (string, error) {
-	if err := validateUploadID(uploadID); err != nil {
+	uploadID, session, err := uploadStorageID(uploadID)
+	if err != nil {
 		return "", err
 	}
-	if index < 0 {
-		return "", errors.New("chunk index must be non-negative")
+	if index < 0 || (session.CryptoSuite == CryptoSuitePQ1 && index >= session.ChunkCount) {
+		return "", errors.New("invalid upload chunk index")
 	}
 	if size < 0 {
 		return "", errors.New("chunk size must be non-negative")
@@ -250,17 +266,18 @@ func (s *Store) PutChunk(ctx context.Context, uploadID string, index int, body i
 }
 
 func (s *Store) PresignedUpload(ctx context.Context, uploadID string, index int, size int64, ttl time.Duration) (string, error) {
-	if err := validateUploadID(uploadID); err != nil {
+	uploadID, session, err := uploadStorageID(uploadID)
+	if err != nil {
 		return "", err
 	}
-	if index < 0 {
-		return "", errors.New("chunk index must be non-negative")
+	if index < 0 || (session.CryptoSuite == CryptoSuitePQ1 && index >= session.ChunkCount) {
+		return "", errors.New("invalid upload chunk index")
 	}
 	if size <= 0 {
 		return "", errors.New("chunk size must be positive")
 	}
-	if ttl <= 0 {
-		ttl = defaultUploadURLTTL
+	if ttl < time.Second {
+		return "", errors.New("upload URL requires at least one second")
 	}
 
 	objectKey := uploadObjectKey(uploadID, index)
@@ -277,13 +294,19 @@ func (s *Store) CompleteUpload(ctx context.Context, req FileUploadCompleteReques
 	if err := req.Validate(); err != nil {
 		return MultipartFileRef{}, err
 	}
-	for i, chunk := range req.Chunks {
-		if chunk.Index != i {
-			return MultipartFileRef{}, fmt.Errorf("chunks must be ordered from 0 to %d", len(req.Chunks)-1)
-		}
+	uploadID, session, err := uploadStorageID(req.UploadID)
+	if err != nil {
+		return MultipartFileRef{}, err
 	}
-
-	uploadID := req.UploadID
+	if session.CryptoSuite != req.CryptoSuite || (req.CryptoSuite == CryptoSuitePQ1 &&
+		(session.ChannelUUID != req.ChannelUUID || session.ChunkCount != req.ChunkCount ||
+			session.TotalCiphertextBytes != req.TotalCiphertextBytes)) {
+		return MultipartFileRef{}, errors.New("file does not match upload session")
+	}
+	ref := req.fileRef(uploadID)
+	if err := ref.Validate(); err != nil {
+		return MultipartFileRef{}, err
+	}
 	requestFingerprint, err := uploadCompletionRequestFingerprint(req)
 	if err != nil {
 		return MultipartFileRef{}, err
@@ -294,43 +317,7 @@ func (s *Store) CompleteUpload(ctx context.Context, req FileUploadCompleteReques
 	}
 
 	if marker.completed {
-		chunks := make([]MultipartFileRefChunk, len(req.Chunks))
-		var totalCiphertext int64
-		for i, chunk := range req.Chunks {
-			finalKey := finalUploadObjectKey(uploadID, chunk.Index)
-			finalStat, err := s.client.StatObject(ctx, s.bucket, finalKey, minio.StatObjectOptions{})
-			if err != nil {
-				if isObjectNotFound(err) {
-					return MultipartFileRef{}, ErrUploadInProgress
-				}
-				return MultipartFileRef{}, fmt.Errorf("stat finalized chunk %d: %w", chunk.Index, err)
-			}
-			if finalStat.Size != chunk.CiphertextBytes {
-				return MultipartFileRef{}, fmt.Errorf("finalized chunk %d ciphertext bytes mismatch", chunk.Index)
-			}
-			totalCiphertext += finalStat.Size
-			chunks[i] = MultipartFileRefChunk{
-				Index:           chunk.Index,
-				StorageKey:      finalKey,
-				CiphertextBytes: finalStat.Size,
-				CiphertextHash:  chunk.CiphertextHash,
-			}
-		}
-		if totalCiphertext != req.TotalCiphertextBytes {
-			return MultipartFileRef{}, fmt.Errorf("total ciphertext bytes mismatch: got %d want %d", totalCiphertext, req.TotalCiphertextBytes)
-		}
-
-		ref := MultipartFileRef{
-			StorageBackend:       FileStorageBackendS3,
-			ChunkSizeBytes:       req.ChunkSizeBytes,
-			ChunkCount:           len(chunks),
-			TotalPlaintextBytes:  req.TotalPlaintextBytes,
-			TotalCiphertextBytes: totalCiphertext,
-			BaseIV:               req.BaseIV,
-			EncContentKey:        req.EncContentKey,
-			Chunks:               chunks,
-		}
-		if err := ref.Validate(); err != nil {
+		if err := s.verifyFinalObjects(ctx, req.ChannelUUID, ref, marker.fileFingerprint); err != nil {
 			return MultipartFileRef{}, err
 		}
 		return ref, nil
@@ -350,15 +337,12 @@ func (s *Store) CompleteUpload(ctx context.Context, req FileUploadCompleteReques
 				requestFingerprint,
 				marker.etag,
 				uploadCompletionReleased,
+				"",
 			)
 		}
 	}()
 
-	chunks := make([]MultipartFileRefChunk, len(req.Chunks))
-	sourceETags := make([]string, len(req.Chunks))
-	var totalCiphertext int64
-	for i, chunk := range req.Chunks {
-		finalKey := finalUploadObjectKey(uploadID, chunk.Index)
+	for _, chunk := range req.Chunks {
 		objectKey := uploadObjectKey(uploadID, chunk.Index)
 		stat, err := s.client.StatObject(ctx, s.bucket, objectKey, minio.StatObjectOptions{})
 		if err != nil {
@@ -372,23 +356,11 @@ func (s *Store) CompleteUpload(ctx context.Context, req FileUploadCompleteReques
 		if stat.Size != chunk.CiphertextBytes {
 			return MultipartFileRef{}, fmt.Errorf("chunk %d ciphertext bytes mismatch", chunk.Index)
 		}
-
-		sourceETags[i] = etag
-		totalCiphertext += stat.Size
-		chunks[i] = MultipartFileRefChunk{
-			Index:           chunk.Index,
-			StorageKey:      finalKey,
-			CiphertextBytes: stat.Size,
-			CiphertextHash:  chunk.CiphertextHash,
-		}
 	}
 
-	if totalCiphertext != req.TotalCiphertextBytes {
-		return MultipartFileRef{}, fmt.Errorf("total ciphertext bytes mismatch: got %d want %d", totalCiphertext, req.TotalCiphertextBytes)
-	}
-
-	for i, chunk := range chunks {
-		_, err := s.client.CopyObject(
+	finalETags := make([]string, len(ref.Chunks))
+	for i, chunk := range ref.Chunks {
+		copied, err := s.client.CopyObject(
 			ctx,
 			minio.CopyDestOptions{
 				Bucket: s.bucket,
@@ -397,25 +369,22 @@ func (s *Store) CompleteUpload(ctx context.Context, req FileUploadCompleteReques
 			minio.CopySrcOptions{
 				Bucket:    s.bucket,
 				Object:    uploadObjectKey(uploadID, chunk.Index),
-				MatchETag: sourceETags[i],
+				MatchETag: normalizeETag(req.Chunks[i].ETag),
 			},
 		)
 		if err != nil {
 			return MultipartFileRef{}, fmt.Errorf("finalize chunk %d: %w", chunk.Index, err)
 		}
+		if req.CryptoSuite == CryptoSuitePQ1 {
+			if err := s.verifyCiphertext(ctx, chunk); err != nil {
+				return MultipartFileRef{}, err
+			}
+			finalETags[i] = normalizeETag(copied.ETag)
+		}
 	}
 
-	ref := MultipartFileRef{
-		StorageBackend:       FileStorageBackendS3,
-		ChunkSizeBytes:       req.ChunkSizeBytes,
-		ChunkCount:           len(chunks),
-		TotalPlaintextBytes:  req.TotalPlaintextBytes,
-		TotalCiphertextBytes: totalCiphertext,
-		BaseIV:               req.BaseIV,
-		EncContentKey:        req.EncContentKey,
-		Chunks:               chunks,
-	}
-	if err := ref.Validate(); err != nil {
+	fileFingerprint, err := completedFileFingerprint(req.ChannelUUID, ref, finalETags)
+	if err != nil {
 		return MultipartFileRef{}, err
 	}
 	if _, err := s.transitionUploadCompletionMarker(
@@ -424,6 +393,7 @@ func (s *Store) CompleteUpload(ctx context.Context, req FileUploadCompleteReques
 		requestFingerprint,
 		marker.etag,
 		uploadCompletionCompleted,
+		fileFingerprint,
 	); err != nil {
 		if isConditionalWriteConflict(err) {
 			return MultipartFileRef{}, ErrUploadInProgress
@@ -493,6 +463,7 @@ func (s *Store) putUploadCompletionMarker(
 	uploadID string,
 	requestFingerprint string,
 	state uploadCompletionMarkerState,
+	fileFingerprint string,
 	matchETag string,
 	createOnly bool,
 ) (minio.UploadInfo, error) {
@@ -512,6 +483,9 @@ func (s *Store) putUploadCompletionMarker(
 			uploadCompletionFingerprintMetadata:    requestFingerprint,
 			uploadCompletionLeaseExpiresAtMetadata: strconv.FormatInt(leaseExpiresAt.UnixMilli(), 10),
 		},
+	}
+	if fileFingerprint != "" {
+		options.UserMetadata[uploadCompletionFileMetadata] = fileFingerprint
 	}
 	if createOnly {
 		options.SetMatchETagExcept("*")
@@ -546,6 +520,7 @@ func (s *Store) acquireUploadCompletionMarker(
 				requestFingerprint,
 				uploadCompletionInProgress,
 				"",
+				"",
 				true,
 			)
 			if err == nil {
@@ -568,7 +543,10 @@ func (s *Store) acquireUploadCompletionMarker(
 			if current.requestFingerprint != requestFingerprint {
 				return uploadCompletionMarkerAcquisition{}, errUploadCompletionMismatch
 			}
-			return uploadCompletionMarkerAcquisition{completed: true}, nil
+			return uploadCompletionMarkerAcquisition{
+				completed:       true,
+				fileFingerprint: uploadCompletionMetadataValue(info, uploadCompletionFileMetadata),
+			}, nil
 		}
 		if current.state == uploadCompletionInProgress {
 			if current.requestFingerprint != requestFingerprint {
@@ -584,6 +562,7 @@ func (s *Store) acquireUploadCompletionMarker(
 			uploadID,
 			requestFingerprint,
 			uploadCompletionInProgress,
+			"",
 			info.ETag,
 			false,
 		)
@@ -607,12 +586,14 @@ func (s *Store) transitionUploadCompletionMarker(
 	requestFingerprint string,
 	ownerETag string,
 	state uploadCompletionMarkerState,
+	fileFingerprint string,
 ) (minio.UploadInfo, error) {
 	return s.putUploadCompletionMarker(
 		ctx,
 		uploadID,
 		requestFingerprint,
 		state,
+		fileFingerprint,
 		ownerETag,
 		false,
 	)
@@ -625,8 +606,8 @@ func (s *Store) PresignedDownload(ctx context.Context, fileRef MultipartFileRef,
 	if index < 0 {
 		return "", errors.New("chunk index must be non-negative")
 	}
-	if ttl <= 0 {
-		ttl = defaultDownloadURLTTL
+	if ttl < time.Second {
+		return "", errors.New("download URL requires at least one second")
 	}
 
 	chunk, ok := fileRef.chunkByIndex(index)
@@ -725,12 +706,6 @@ func (ref MultipartFileRef) Validate() error {
 	if ref.TotalCiphertextBytes <= 0 {
 		return errors.New("totalCiphertextBytes must be positive")
 	}
-	if !isBase64URL(ref.BaseIV) {
-		return errors.New("baseIv must be base64url")
-	}
-	if !isBase64URL(ref.EncContentKey) {
-		return errors.New("encContentKey must be base64url")
-	}
 	if len(ref.Chunks) == 0 {
 		return errors.New("chunks must not be empty")
 	}
@@ -738,10 +713,28 @@ func (ref MultipartFileRef) Validate() error {
 		return errors.New("chunks length must equal chunkCount")
 	}
 
+	if ref.CryptoSuite == CryptoSuitePQ1 {
+		if err := ref.validatePQ1(); err != nil {
+			return err
+		}
+	} else {
+		if ref.CryptoSuite != "" || ref.KEMCiphertext != "" || ref.KDFSalt != "" {
+			return errors.New("unexpected file encryption fields")
+		}
+		if !isBase64URL(ref.BaseIV) {
+			return errors.New("baseIv must be base64url")
+		}
+		if !isBase64URL(ref.EncContentKey) {
+			return errors.New("encContentKey must be base64url")
+		}
+	}
 	var totalCiphertext int64
 	for i, chunk := range ref.Chunks {
 		if chunk.Index != i {
 			return fmt.Errorf("chunk %d index mismatch", i)
+		}
+		if ref.CryptoSuite == "" && strings.HasPrefix(chunk.StorageKey, chunkObjectPrefix+"/"+pq1StoragePrefix) {
+			return errors.New("unexpected pq1 storage key")
 		}
 		if chunk.StorageKey == "" {
 			return fmt.Errorf("chunk %d storageKey is required", i)
@@ -762,6 +755,14 @@ func (ref MultipartFileRef) Validate() error {
 }
 
 func (req FileUploadInitiateRequest) Validate() error {
+	if req.CryptoSuite == CryptoSuitePQ1 {
+		if int64(req.ChunkCount) > maxPQ1ChunkCount || req.TotalCiphertextBytes > maxSafeInteger ||
+			req.TotalCiphertextBytes < int64(req.ChunkCount)*(gcmTagSize+1) {
+			return errors.New("invalid pq1 upload dimensions")
+		}
+	} else if req.CryptoSuite != "" {
+		return errors.New("unsupported crypto suite")
+	}
 	if req.ChannelUUID == "" {
 		return errors.New("channelUuid is required")
 	}
@@ -778,6 +779,22 @@ func (req FileUploadInitiateRequest) Validate() error {
 }
 
 func (req FileUploadCompleteRequest) Validate() error {
+	if req.CryptoSuite == CryptoSuitePQ1 {
+		if !isChannelUUID(req.ChannelUUID) || !isCanonicalBase64URL(req.UploadID) ||
+			req.ChunkCount != len(req.Chunks) {
+			return errors.New("invalid pq1 upload fields")
+		}
+		for i, chunk := range req.Chunks {
+			if !validETag(chunk.ETag) {
+				return fmt.Errorf("chunk %d has invalid etag", i)
+			}
+		}
+		return req.fileRef(pq1StorageID(req.UploadID)).Validate()
+	}
+	if req.CryptoSuite != "" || req.ChannelUUID != "" || req.ChunkCount != 0 ||
+		req.KEMCiphertext != "" || req.KDFSalt != "" {
+		return errors.New("unexpected upload fields")
+	}
 	if !isBase64URL(req.UploadID) {
 		return errors.New("uploadId must be base64url")
 	}
@@ -931,13 +948,6 @@ func parseS3Endpoint(raw string, defaultUseSSL bool) (string, bool, error) {
 	default:
 		return "", false, fmt.Errorf("s3 endpoint %q must use http or https", value)
 	}
-}
-
-func validateUploadID(uploadID string) error {
-	if !isBase64URL(uploadID) {
-		return errors.New("uploadId must be base64url")
-	}
-	return nil
 }
 
 func normalizeETag(etag string) string {

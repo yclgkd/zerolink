@@ -771,3 +771,17 @@ func TestFileDownloadProxyRouteReturnsStorageErrorWhenFirstReadFails(t *testing.
 		t.Fatalf("body = %q, want STORAGE_ERROR", downloadRes.Body.String())
 	}
 }
+
+func TestRejectPQ1UploadForLegacyChannel(t *testing.T) {
+	router := newProxyTestRouter(stubFileStore{}, stubProtocol{
+		publicStatus: func(context.Context, string) (service.PublicStatusOutput, error) {
+			return service.PublicStatusOutput{OK: true, State: "locked"}, nil
+		},
+	})
+	req := httptest.NewRequest(http.MethodPost, "/api/file/initiate", strings.NewReader(`{"channelUuid":"aaaaaaaaaaaaaaaaaaaaa","cryptoSuite":"MLKEM768-X25519","chunkCount":1,"totalCiphertextBytes":64}`))
+	res := httptest.NewRecorder()
+	router.ServeHTTP(res, req)
+	if res.Code != http.StatusConflict {
+		t.Fatalf("mixed upload status = %d", res.Code)
+	}
+}

@@ -1725,3 +1725,19 @@ func TestDeleteChallengeMatchesProtocolFixture(t *testing.T) {
 		t.Errorf("delete challenge = %q, want %q", gotB64u, wantB64u)
 	}
 }
+
+func TestLegacyIntentRejectsPQ1File(t *testing.T) {
+	ref := filestore.MultipartFileRef{
+		CryptoSuite: store.CryptoSuitePQ1, StorageBackend: filestore.FileStorageBackendS3,
+		ChunkSizeBytes: 1, ChunkCount: 1, TotalPlaintextBytes: 1, TotalCiphertextBytes: 17,
+		BaseIV: encodeBase64URL(make([]byte, 12)), KEMCiphertext: encodeBase64URL(make([]byte, 1120)), KDFSalt: encodeBase64URL(make([]byte, 32)),
+		Chunks: []filestore.MultipartFileRefChunk{{StorageKey: "files/test/final/0000.bin", CiphertextBytes: 17, CiphertextHash: strings.Repeat("a", 64)}},
+	}
+	if err := ref.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	intent := ManageIntent{Op: "update", UUID: strings.Repeat("a", 21), Nonce: strings.Repeat("a", 32), ReceiverPubFpr: strings.Repeat("a", 64), ExpireAt: json.RawMessage("null"), PayloadKind: "file", FileRef: &ref}
+	if intent.Validate() == nil {
+		t.Fatal("legacy signature cannot cover pq1 material")
+	}
+}
