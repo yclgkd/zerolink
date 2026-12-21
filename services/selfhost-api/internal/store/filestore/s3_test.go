@@ -20,6 +20,7 @@ import (
 )
 
 type fakeS3Object struct {
+	body     []byte
 	etag     string
 	size     int64
 	metadata http.Header
@@ -96,6 +97,9 @@ func (s *fakeS3Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		w.WriteHeader(http.StatusOK)
+		if r.Method == http.MethodGet {
+			_, _ = w.Write(object.body)
+		}
 	case http.MethodPut:
 		if r.Header.Get("X-Amz-Copy-Source") == "" {
 			key := s.objectKey(r)
@@ -128,7 +132,7 @@ func (s *fakeS3Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 					metadata[name] = append([]string(nil), values...)
 				}
 			}
-			s.objects[key] = fakeS3Object{etag: etag, size: int64(len(body)), metadata: metadata}
+			s.objects[key] = fakeS3Object{etag: etag, size: int64(len(body)), metadata: metadata, body: body}
 			w.Header().Set("ETag", fmt.Sprintf("%q", etag))
 			w.WriteHeader(http.StatusOK)
 			return

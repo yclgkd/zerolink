@@ -406,6 +406,10 @@ func fileInitiateHandler(
 		if !decodeJSONBody(w, r, &input, logger, maxProtocolBodyBytes) {
 			return
 		}
+		if input.CryptoSuite != "" {
+			writeError(logger, w, http.StatusConflict, "CRYPTO_SUITE_MISMATCH", "upload suite mismatch")
+			return
+		}
 		if err := input.Validate(); err != nil {
 			writeError(logger, w, http.StatusBadRequest, "BAD_REQUEST", err.Error())
 			return
@@ -515,6 +519,10 @@ func fileCompleteHandler(
 
 		var input filestore.FileUploadCompleteRequest
 		if !decodeJSONBody(w, r, &input, logger, maxProtocolBodyBytes) {
+			return
+		}
+		if input.CryptoSuite != "" {
+			writeError(logger, w, http.StatusConflict, "CRYPTO_SUITE_MISMATCH", "upload suite mismatch")
 			return
 		}
 		if err := input.Validate(); err != nil {
