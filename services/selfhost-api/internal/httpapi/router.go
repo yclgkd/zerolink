@@ -248,7 +248,7 @@ func NewRouter(deps Dependencies) http.Handler {
 	mux.HandleFunc("/", notFound(logger))
 
 	return loggingMiddleware(
-		securityHeadersMiddleware(recoverMiddleware(mux, logger), deps.AllowedOrigin),
+		securityHeadersMiddleware(recoverMiddleware(limitJSONRequests(mux, deps.TrustedProxyCIDRs, logger), logger), deps.AllowedOrigin),
 		logger,
 	)
 }
@@ -826,6 +826,14 @@ func createBeginHandler(
 	maxProtocolBodyBytes int64,
 ) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		// Channel creation abuse is caller-scoped, so enforce before the request reaches per-UUID service state.
+		rateLimitSubject := buildCallerRateLimitSubject(r, trustedProxyCIDRs)
+		if retryAfterSeconds, limited := rateLimiter.Enforce(rateLimitSubject, time.Now(), createBeginRateLimitConfig); limited {
+			w.Header().Set("Retry-After", strconv.Itoa(retryAfterSeconds))
+			writeError(logger, w, http.StatusTooManyRequests, "RATE_LIMITED", "create begin rate limit exceeded")
+			return
+		}
+
 		var input service.CreateBeginInput
 		if !decodeJSONBody(w, r, &input, logger, maxProtocolBodyBytes) {
 			return
@@ -835,14 +843,6 @@ func createBeginHandler(
 			writeError(logger, w, http.StatusBadRequest, "BAD_REQUEST", "path/body uuid mismatch")
 			return
 		}
-		// Channel creation abuse is caller-scoped, so enforce before the request reaches per-UUID service state.
-		rateLimitSubject := buildCallerRateLimitSubject(r, trustedProxyCIDRs)
-		if retryAfterSeconds, limited := rateLimiter.Enforce(rateLimitSubject, time.Now(), createBeginRateLimitConfig); limited {
-			w.Header().Set("Retry-After", strconv.Itoa(retryAfterSeconds))
-			writeError(logger, w, http.StatusTooManyRequests, "RATE_LIMITED", "create begin rate limit exceeded")
-			return
-		}
-
 		output, err := protocolService.CreateBegin(r.Context(), input)
 		if err != nil {
 			writeProtocolError(logger, w, err)
@@ -1074,18 +1074,15 @@ func decodeJSONBody(w http.ResponseWriter, r *http.Request, dst any, logger *slo
 	r.Body = http.MaxBytesReader(w, r.Body, maxBytes)
 	defer r.Body.Close()
 
-	decoder := json.NewDecoder(r.Body)
-	if err := decoder.Decode(dst); err != nil {
+	data, err := io.ReadAll(r.Body)
+	if err != nil {
 		var maxBytesErr *http.MaxBytesError
 		if errors.As(err, &maxBytesErr) {
 			writeError(logger, w, http.StatusRequestEntityTooLarge, "BAD_REQUEST", "request body too large")
 			return false
 		}
-		writeError(logger, w, http.StatusBadRequest, "BAD_REQUEST", "invalid json body")
-		return false
 	}
-	var trailing json.RawMessage
-	if err := decoder.Decode(&trailing); !errors.Is(err, io.EOF) {
+	if err != nil || decodeChannelJSON(data, dst) != nil {
 		writeError(logger, w, http.StatusBadRequest, "BAD_REQUEST", "invalid json body")
 		return false
 	}

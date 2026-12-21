@@ -1,6 +1,10 @@
 package httpapi
 
 import (
+	"log/slog"
+	"net/http"
+	"net/netip"
+	"strconv"
 	"sync"
 	"time"
 )
@@ -101,4 +105,22 @@ func ceilRateLimitRetryAfterSeconds(value time.Duration) int {
 		return 1
 	}
 	return int((value + time.Second - 1) / time.Second)
+}
+
+// Bound parsing work even for invalid bodies that never reach a channel.
+// Per-channel and creation limits still apply separately.
+var jsonRequestLimit = requestRateLimitConfig{maxRequests: 120, window: time.Minute}
+
+func limitJSONRequests(next http.Handler, trusted []netip.Prefix, logger *slog.Logger) http.Handler {
+	limits := newRequestRateLimiter()
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost {
+			if retry, limited := limits.Enforce(extractCallerIP(r, trusted), time.Now(), jsonRequestLimit); limited {
+				w.Header().Set("Retry-After", strconv.Itoa(retry))
+				writeError(logger, w, http.StatusTooManyRequests, "RATE_LIMITED", "request rate limit exceeded")
+				return
+			}
+		}
+		next.ServeHTTP(w, r)
+	})
 }
