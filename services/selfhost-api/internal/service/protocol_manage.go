@@ -178,14 +178,11 @@ func (s *ProtocolService) LockBegin(ctx context.Context, input LockBeginInput) (
 		return LockBeginOutput{}, badRequest("invalid uuid")
 	}
 
-	now := s.now().UTC()
 	var output LockBeginOutput
 
-	err := s.db.WithChannelTx(ctx, input.UUID, func(ctx context.Context, tx *store.ChannelTx) error {
-		channel, err := tx.LoadActiveChannel(ctx, now)
-		if err != nil {
-			return err
-		}
+	err := s.withActiveChannel(ctx, input.UUID, func(op *channelOperation) error {
+		channel, tx, now := op.channel, op.tx, op.now
+
 		if err := requireSuite(channel, input.CryptoSuite); err != nil {
 			return err
 		}
@@ -206,6 +203,7 @@ func (s *ProtocolService) LockBegin(ctx context.Context, input LockBeginInput) (
 			activeChallenge.ExpiresAt.After(now) &&
 			activeChallenge.ChallengeID != nil &&
 			activeChallenge.ChallengeValue != nil {
+			activeChallenge.ExpiresAt = timePtr(op.capChallenge(*activeChallenge.ExpiresAt))
 			commitCookieSignal, err := s.buildCommitCookieSignal(
 				CommitCookieKindLock,
 				input.UUID,
@@ -252,7 +250,7 @@ func (s *ProtocolService) LockBegin(ctx context.Context, input LockBeginInput) (
 		if err != nil {
 			return err
 		}
-		expiresAt := now.Add(time.Duration(challengeTTLMS) * time.Millisecond)
+		expiresAt := op.capChallenge(now.Add(time.Duration(challengeTTLMS) * time.Millisecond))
 
 		var commitTokenMode *store.CommitTokenMode
 		if s.shouldEnableCommitCookieBinding(input.RateLimitSubject) {
@@ -316,13 +314,10 @@ func (s *ProtocolService) LockCommit(ctx context.Context, input LockCommitInput)
 		return LockCommitOutput{}, err
 	}
 
-	now := s.now().UTC()
 	var publishedState RealtimeStateOutput
-	err := s.db.WithChannelTx(ctx, input.UUID, func(ctx context.Context, tx *store.ChannelTx) error {
-		channel, err := tx.LoadActiveChannel(ctx, now)
-		if err != nil {
-			return err
-		}
+	err := s.withActiveChannel(ctx, input.UUID, func(op *channelOperation) error {
+		channel, tx, now := op.channel, op.tx, op.now
+
 		if err := requireSuite(channel, input.CryptoSuite); err != nil {
 			return err
 		}
@@ -346,6 +341,7 @@ func (s *ProtocolService) LockCommit(ctx context.Context, input LockCommitInput)
 			}
 			return challengeInvalid("lock challenge expired")
 		}
+		op.challengeExpiry = *challenge.ExpiresAt
 		if challenge.ConsumedAt != nil {
 			return challengeConsumed("lock challenge already consumed")
 		}
@@ -411,14 +407,11 @@ func (s *ProtocolService) CompoundBegin(ctx context.Context, input CompoundBegin
 		return CompoundBeginOutput{}, badRequest("invalid uuid")
 	}
 
-	now := s.now().UTC()
 	var output CompoundBeginOutput
 
-	err := s.db.WithChannelTx(ctx, input.UUID, func(ctx context.Context, tx *store.ChannelTx) error {
-		channel, err := tx.LoadActiveChannel(ctx, now)
-		if err != nil {
-			return err
-		}
+	err := s.withActiveChannel(ctx, input.UUID, func(op *channelOperation) error {
+		channel, tx, now := op.channel, op.tx, op.now
+
 		if err := requireSuite(channel, input.CryptoSuite); err != nil {
 			return err
 		}
@@ -456,7 +449,7 @@ func (s *ProtocolService) CompoundBegin(ctx context.Context, input CompoundBegin
 			if err != nil {
 				return err
 			}
-			expiresAt := now.Add(time.Duration(challengeTTLMS) * time.Millisecond)
+			expiresAt := op.capChallenge(now.Add(time.Duration(challengeTTLMS) * time.Millisecond))
 
 			var commitTokenMode *store.CommitTokenMode
 			if s.shouldEnableCommitCookieBinding(input.RateLimitSubject) {
@@ -477,6 +470,7 @@ func (s *ProtocolService) CompoundBegin(ctx context.Context, input CompoundBegin
 			}
 		}
 
+		activeChallenge.ExpiresAt = timePtr(op.capChallenge(*activeChallenge.ExpiresAt))
 		adminMode := resolveChannelAdminMode(channel)
 		output = CompoundBeginOutput{
 			CryptoSuite: suiteForWire(channel),
@@ -552,15 +546,11 @@ func (s *ProtocolService) CompoundCommit(ctx context.Context, input CompoundComm
 		return CompoundCommitOutput{}, err
 	}
 
-	now := s.now().UTC()
-
 	var publishedState RealtimeStateOutput
 	var closedReason *realtime.CloseReason
-	err := s.db.WithChannelTx(ctx, input.UUID, func(ctx context.Context, tx *store.ChannelTx) error {
-		channel, err := tx.LoadActiveChannel(ctx, now)
-		if err != nil {
-			return err
-		}
+	err := s.withActiveChannel(ctx, input.UUID, func(op *channelOperation) error {
+		channel, tx, now := op.channel, op.tx, op.now
+
 		if err := requireSuite(channel, input.CryptoSuite); err != nil {
 			return err
 		}
@@ -597,6 +587,7 @@ func (s *ProtocolService) CompoundCommit(ctx context.Context, input CompoundComm
 			}
 			return challengeInvalid("compound challenge expired")
 		}
+		op.challengeExpiry = *challenge.ExpiresAt
 		if challenge.ConsumedAt != nil {
 			return challengeConsumed("compound challenge already consumed")
 		}
@@ -854,15 +845,11 @@ func (s *ProtocolService) DecryptFetch(ctx context.Context, uuid string) (Decryp
 		return DecryptFetchOutput{}, badRequest("invalid uuid")
 	}
 
-	now := s.now().UTC()
 	var output DecryptFetchOutput
 
-	err := s.db.WithChannelTx(ctx, uuid, func(ctx context.Context, tx *store.ChannelTx) error {
-		channel, err := tx.LoadActiveChannel(ctx, now)
-		if err != nil {
-			return err
-		}
-		output, err = buildDecryptFetchOutput(channel)
+	err := s.withActiveChannel(ctx, uuid, func(op *channelOperation) error {
+		var err error
+		output, err = buildDecryptFetchOutput(op.channel)
 		return err
 	})
 	if err != nil {

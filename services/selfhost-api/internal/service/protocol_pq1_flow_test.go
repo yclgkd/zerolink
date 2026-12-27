@@ -32,12 +32,16 @@ func TestProtocolServicePQ1Flow(t *testing.T) {
 			}
 			id := v.Intent.UUID
 			fileReady := false
+			var afterVerify func()
 			svc := NewProtocolService(db, ProtocolConfig{
 				RPID: regressionRPID, RPOrigin: regressionRPOrigin,
 				File: FilePolicy{MultipartSupported: true},
 				CompletedFileVerifier: pq1FileCheck(func(_ context.Context, uuid string, ref filestore.MultipartFileRef) error {
 					if !fileReady || uuid != id || ref.KDFSalt != v.Intent.FileRef.KDFSalt {
 						return errors.New("unverified file")
+					}
+					if afterVerify != nil {
+						afterVerify()
 					}
 					return nil
 				}),
@@ -99,6 +103,14 @@ func TestProtocolServicePQ1Flow(t *testing.T) {
 				_, err = svc.CompoundCommit(ctx, update)
 				requireProtocolError(t, err, "CIPHER_BUNDLE_INVALID", 400)
 				fileReady = true
+				originalClock := svc.(*ProtocolService).now
+				afterVerify = func() {
+					svc.(*ProtocolService).now = func() time.Time { return time.UnixMilli(begin.Challenge.ExpiresAt) }
+				}
+				_, err = svc.CompoundCommit(ctx, update)
+				requireProtocolError(t, err, "CHALLENGE_INVALID", 401)
+				svc.(*ProtocolService).now = originalClock
+				afterVerify = nil
 			}
 			committed, err := svc.CompoundCommit(ctx, update)
 			if err != nil || committed.CryptoSuite != pqSuite {
