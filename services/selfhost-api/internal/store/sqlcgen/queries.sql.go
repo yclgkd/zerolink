@@ -20,6 +20,27 @@ func (q *Queries) AcquireChannelAdvisoryLock(ctx context.Context, pgAdvisoryXact
 	return err
 }
 
+const capRSAChallengeExpiry = `-- name: CapRSAChallengeExpiry :exec
+UPDATE active_challenges AS a SET expires_at = c.expires_at
+FROM channels AS c WHERE a.channel_id = c.uuid AND c.crypto_suite = 'RSA-OAEP-256'
+  AND a.expires_at > c.expires_at
+`
+
+func (q *Queries) CapRSAChallengeExpiry(ctx context.Context) error {
+	_, err := q.db.Exec(ctx, capRSAChallengeExpiry)
+	return err
+}
+
+const capRSAChannelExpiry = `-- name: CapRSAChannelExpiry :exec
+UPDATE channels SET expires_at = $1::timestamptz
+WHERE crypto_suite = 'RSA-OAEP-256' AND expires_at > $1::timestamptz
+`
+
+func (q *Queries) CapRSAChannelExpiry(ctx context.Context, deadline pgtype.Timestamptz) error {
+	_, err := q.db.Exec(ctx, capRSAChannelExpiry, deadline)
+	return err
+}
+
 const deleteActiveChallenge = `-- name: DeleteActiveChallenge :exec
 DELETE FROM active_challenges
 WHERE channel_id = $1
@@ -223,6 +244,22 @@ func (q *Queries) GetUsedNonce(ctx context.Context, arg GetUsedNonceParams) (Use
 	return i, err
 }
 
+const initRSAGrantHorizon = `-- name: InitRSAGrantHorizon :exec
+INSERT INTO service_metadata (metadata_key, metadata_value)
+SELECT 'rsa_presign_until_ms',
+  CASE WHEN EXISTS (SELECT 1 FROM channels WHERE crypto_suite = 'RSA-OAEP-256')
+    OR EXISTS (SELECT 1 FROM terminal_tombstones)
+  THEN $1::bigint::text ELSE '0' END
+ON CONFLICT (metadata_key) DO NOTHING
+`
+
+// Before v0.9 the server did not track direct URLs. On an upgrade, allow
+// one full legacy upload lifetime after the previous server has stopped.
+func (q *Queries) InitRSAGrantHorizon(ctx context.Context, legacyUntilMs int64) error {
+	_, err := q.db.Exec(ctx, initRSAGrantHorizon, legacyUntilMs)
+	return err
+}
+
 const listExpiredChannelIDs = `-- name: ListExpiredChannelIDs :many
 SELECT uuid
 FROM channels
@@ -323,6 +360,32 @@ func (q *Queries) MarkChallengeConsumed(ctx context.Context, arg MarkChallengeCo
 		&i.CommitTokenMode,
 	)
 	return i, err
+}
+
+const rSAGrantHorizon = `-- name: RSAGrantHorizon :one
+SELECT metadata_value::bigint AS until_ms FROM service_metadata
+WHERE metadata_key = 'rsa_presign_until_ms' FOR UPDATE
+`
+
+func (q *Queries) RSAGrantHorizon(ctx context.Context) (int64, error) {
+	row := q.db.QueryRow(ctx, rSAGrantHorizon)
+	var until_ms int64
+	err := row.Scan(&until_ms)
+	return until_ms, err
+}
+
+const recordRSAGrant = `-- name: RecordRSAGrant :execrows
+UPDATE service_metadata
+SET metadata_value = GREATEST(metadata_value::bigint, $1::bigint)::text
+WHERE metadata_key = 'rsa_presign_until_ms'
+`
+
+func (q *Queries) RecordRSAGrant(ctx context.Context, untilMs int64) (int64, error) {
+	result, err := q.db.Exec(ctx, recordRSAGrant, untilMs)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
 }
 
 const upsertActiveChallenge = `-- name: UpsertActiveChallenge :one

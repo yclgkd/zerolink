@@ -24,6 +24,7 @@ import (
 )
 
 type Dependencies struct {
+	RecordRSAGrant       func(context.Context, time.Time) error
 	Crypto               config.CryptoPolicy
 	Logger               *slog.Logger
 	Services             *service.Container
@@ -210,6 +211,7 @@ func NewRouter(deps Dependencies) http.Handler {
 		maxCompoundCommitBodyBytes = defaultMaxProtocolBodyBytes
 	}
 	proxyTargets := newProxyTargetAuthorizer(deps.UploadTokenSecret)
+	proxyTargets.recordRSAGrant = deps.RecordRSAGrant
 	createBeginRateLimiter := newRequestRateLimiter()
 	fileInitiateRateLimiter := newRequestRateLimiter()
 
@@ -561,7 +563,12 @@ func fileInitiateHandler(
 			chunks = append(chunks, filestore.FileUploadChunkTarget{Index: index, UploadURL: uploadURL})
 		}
 
+		recordErr := proxyTargets.recordGrant(ctx, usePresigned, input.CryptoSuite, session.expiresAt)
 		if !stillActive() {
+			return
+		}
+		if recordErr != nil {
+			writeError(logger, w, http.StatusServiceUnavailable, "CRYPTO_POLICY_UNAVAILABLE", "cannot record presigned URL lifetime")
 			return
 		}
 		writeJSON(logger, w, http.StatusOK, filestore.FileUploadInitiateResponse{
@@ -780,7 +787,12 @@ func fileFetchHandler(
 			})
 		}
 
+		recordErr := proxyTargets.recordGrant(ctx, usePresigned, output.CryptoSuite, deadline)
 		if !stillCurrent() {
+			return
+		}
+		if recordErr != nil {
+			writeError(logger, w, http.StatusServiceUnavailable, "CRYPTO_POLICY_UNAVAILABLE", "cannot record presigned URL lifetime")
 			return
 		}
 		writeJSON(logger, w, http.StatusOK, filestore.FileFetchResponse{

@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"context"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/base64"
@@ -87,10 +88,21 @@ type proxyDownloadTargetToken struct {
 }
 
 type proxyTargetAuthorizer struct {
+	recordRSAGrant func(context.Context, time.Time) error
 	now            func() time.Time
 	secret         []byte
 	revokedMu      sync.Mutex
 	revokedUploads map[string]time.Time
+}
+
+func (a *proxyTargetAuthorizer) recordGrant(ctx context.Context, direct bool, suite string, until time.Time) error {
+	if !direct || suite != "" {
+		return nil
+	}
+	if a.recordRSAGrant == nil {
+		return errors.New("RSA grant tracking unavailable")
+	}
+	return a.recordRSAGrant(ctx, until)
 }
 
 func newProxyTargetAuthorizer(secret string) *proxyTargetAuthorizer {

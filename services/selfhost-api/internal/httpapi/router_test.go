@@ -230,6 +230,7 @@ func newTestRouterWithLoggerAndTrustedProxies(
 		AllowedOrigin:     "http://localhost:5173",
 		Realtime:          realtimeHub,
 		UploadTokenSecret: testUploadTokenSecret,
+		RecordRSAGrant:    func(context.Context, time.Time) error { return nil },
 		TrustedProxyCIDRs: trustedProxyCIDRs,
 		FilePolicy: FilePolicy{
 			MaxFileBytes:            2_097_152,
@@ -827,6 +828,7 @@ func TestFileInitiateRouteAcceptsNanoIDUUIDAndReturnsTargets(t *testing.T) {
 		AllowedOrigin:     "http://localhost:5173",
 		Realtime:          realtimeHub,
 		UploadTokenSecret: testUploadTokenSecret,
+		RecordRSAGrant:    func(context.Context, time.Time) error { return nil },
 		FileStore: stubFileStore{
 			presignedUpload: func(_ context.Context, uploadID string, index int, size int64, ttl time.Duration) (string, error) {
 				if index == 0 && size != 24 {
@@ -894,6 +896,7 @@ func TestFileInitiateRouteRejectsUnknownChannel(t *testing.T) {
 		Realtime:          realtimeHub,
 		FileStore:         stubFileStore{},
 		UploadTokenSecret: testUploadTokenSecret,
+		RecordRSAGrant:    func(context.Context, time.Time) error { return nil },
 		FilePolicy: FilePolicy{
 			MaxFileBytes:            536_870_912,
 			MultipartThresholdBytes: 2_080_760,
@@ -943,6 +946,7 @@ func TestFileInitiateRouteRejectsExcessiveTotalCiphertextBytes(t *testing.T) {
 		Realtime:          realtimeHub,
 		FileStore:         stubFileStore{},
 		UploadTokenSecret: testUploadTokenSecret,
+		RecordRSAGrant:    func(context.Context, time.Time) error { return nil },
 		FilePolicy: FilePolicy{
 			MaxFileBytes:            32,
 			MultipartThresholdBytes: 16,
@@ -983,6 +987,7 @@ func TestFileInitiateRouteRateLimitsPerCallerAndChannel(t *testing.T) {
 		AllowedOrigin:     "http://localhost:5173",
 		Realtime:          realtimeHub,
 		UploadTokenSecret: testUploadTokenSecret,
+		RecordRSAGrant:    func(context.Context, time.Time) error { return nil },
 		TrustedProxyCIDRs: []netip.Prefix{netip.MustParsePrefix("10.0.0.0/8")},
 		FileStore:         stubFileStore{},
 		FilePolicy: FilePolicy{
@@ -1061,6 +1066,7 @@ func TestFileInitiateRouteDoesNotRateLimitUnknownChannel(t *testing.T) {
 		AllowedOrigin:     "http://localhost:5173",
 		Realtime:          realtimeHub,
 		UploadTokenSecret: testUploadTokenSecret,
+		RecordRSAGrant:    func(context.Context, time.Time) error { return nil },
 		TrustedProxyCIDRs: []netip.Prefix{netip.MustParsePrefix("10.0.0.0/8")},
 		FileStore:         stubFileStore{},
 		FilePolicy: FilePolicy{

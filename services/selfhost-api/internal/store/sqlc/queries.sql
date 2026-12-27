@@ -278,3 +278,31 @@ RETURNING
   channel_id,
   reason,
   finalized_at;
+
+-- name: InitRSAGrantHorizon :exec
+-- Before v0.9 the server did not track direct URLs. On an upgrade, allow
+-- one full legacy upload lifetime after the previous server has stopped.
+INSERT INTO service_metadata (metadata_key, metadata_value)
+SELECT 'rsa_presign_until_ms',
+  CASE WHEN EXISTS (SELECT 1 FROM channels WHERE crypto_suite = 'RSA-OAEP-256')
+    OR EXISTS (SELECT 1 FROM terminal_tombstones)
+  THEN sqlc.arg(legacy_until_ms)::bigint::text ELSE '0' END
+ON CONFLICT (metadata_key) DO NOTHING;
+
+-- name: RecordRSAGrant :execrows
+UPDATE service_metadata
+SET metadata_value = GREATEST(metadata_value::bigint, sqlc.arg(until_ms)::bigint)::text
+WHERE metadata_key = 'rsa_presign_until_ms';
+
+-- name: RSAGrantHorizon :one
+SELECT metadata_value::bigint AS until_ms FROM service_metadata
+WHERE metadata_key = 'rsa_presign_until_ms' FOR UPDATE;
+
+-- name: CapRSAChannelExpiry :exec
+UPDATE channels SET expires_at = sqlc.arg(deadline)::timestamptz
+WHERE crypto_suite = 'RSA-OAEP-256' AND expires_at > sqlc.arg(deadline)::timestamptz;
+
+-- name: CapRSAChallengeExpiry :exec
+UPDATE active_challenges AS a SET expires_at = c.expires_at
+FROM channels AS c WHERE a.channel_id = c.uuid AND c.crypto_suite = 'RSA-OAEP-256'
+  AND a.expires_at > c.expires_at;

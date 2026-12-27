@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"context"
 	"testing"
 	"time"
 )
@@ -27,5 +28,22 @@ func TestProxyTargetAuthorizerRejectsRevokedUploadTargets(t *testing.T) {
 	}
 	if _, ok := authorizer.UploadTarget(target); ok {
 		t.Fatal("UploadTarget() accepted a revoked upload")
+	}
+}
+
+func TestOnlyDirectRSAGrantsRequireTracking(t *testing.T) {
+	a := newProxyTargetAuthorizer("test-secret")
+	ctx := t.Context()
+	until := time.Now().Add(time.Minute)
+	if a.recordGrant(ctx, true, "", until) == nil {
+		t.Fatal("untracked RSA grant accepted")
+	}
+	if a.recordGrant(ctx, false, "", until) != nil || a.recordGrant(ctx, true, "MLKEM768-X25519", until) != nil {
+		t.Fatal("unrelated grants blocked")
+	}
+	var recorded time.Time
+	a.recordRSAGrant = func(_ context.Context, at time.Time) error { recorded = at; return nil }
+	if err := a.recordGrant(ctx, true, "", until); err != nil || !recorded.Equal(until) {
+		t.Fatalf("recorded deadline %v: %v", recorded, err)
 	}
 }
