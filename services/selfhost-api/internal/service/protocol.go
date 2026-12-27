@@ -230,7 +230,6 @@ func (s *ProtocolService) CreateBegin(ctx context.Context, input CreateBeginInpu
 		return CreateBeginOutput{}, err
 	}
 
-	now := s.now().UTC()
 	challengeBuffer := make([]byte, createChallengeBytes)
 	if _, err := s.randomRead(challengeBuffer); err != nil {
 		return CreateBeginOutput{}, internalError(fmt.Errorf("generate create challenge: %w", err))
@@ -240,6 +239,7 @@ func (s *ProtocolService) CreateBegin(ctx context.Context, input CreateBeginInpu
 	var expiredDuplicate bool
 
 	err = s.db.WithChannelTx(ctx, input.UUID, func(ctx context.Context, tx *store.ChannelTx) error {
+		now := s.now().UTC().Truncate(time.Millisecond)
 		tombstone, err := tx.GetTerminalTombstone(ctx)
 		if err != nil {
 			return err
@@ -353,15 +353,8 @@ func (s *ProtocolService) CreateFinish(ctx context.Context, input CreateFinishIn
 		return CreateFinishOutput{}, err
 	}
 
-	now := s.now().UTC()
-	err := s.db.WithChannelTx(ctx, input.UUID, func(ctx context.Context, tx *store.ChannelTx) error {
-		channel, err := tx.LoadActiveChannel(ctx, now)
-		if err != nil {
-			return err
-		}
-		if channel == nil {
-			return notFound("channel not found")
-		}
+	err := s.withActiveChannel(ctx, input.UUID, func(op *channelOperation) error {
+		channel, tx := op.channel, op.tx
 
 		if err := matchSuite(channel, input.CryptoSuite); err != nil {
 			return err
@@ -424,19 +417,10 @@ func (s *ProtocolService) PublicStatus(ctx context.Context, uuid string) (Public
 		return PublicStatusOutput{}, badRequest("invalid uuid")
 	}
 
-	now := s.now().UTC()
 	var output PublicStatusOutput
-	var channelNotFound bool
 
-	err := s.db.WithChannelTx(ctx, uuid, func(ctx context.Context, tx *store.ChannelTx) error {
-		channel, err := tx.LoadActiveChannel(ctx, now)
-		if errors.Is(err, store.ErrChannelNotFound) {
-			channelNotFound = true
-			return nil // commit so any tombstone written by lazy expiry finalization is persisted
-		}
-		if err != nil {
-			return err
-		}
+	err := s.withActiveChannel(ctx, uuid, func(op *channelOperation) error {
+		channel := op.channel
 
 		if channel.LockKey == nil || *channel.LockKey == "" {
 			return notFound("channel not created")
@@ -465,9 +449,6 @@ func (s *ProtocolService) PublicStatus(ctx context.Context, uuid string) (Public
 	if err != nil {
 		return PublicStatusOutput{}, mapProtocolError(err)
 	}
-	if channelNotFound {
-		return PublicStatusOutput{}, notFound("channel not found")
-	}
 
 	return output, nil
 }
@@ -480,14 +461,10 @@ func (s *ProtocolService) RealtimeState(ctx context.Context, uuid string) (Realt
 		return RealtimeStateOutput{}, badRequest("invalid uuid")
 	}
 
-	now := s.now().UTC()
 	var output RealtimeStateOutput
 
-	err := s.db.WithChannelTx(ctx, uuid, func(ctx context.Context, tx *store.ChannelTx) error {
-		channel, err := tx.LoadActiveChannel(ctx, now)
-		if err != nil {
-			return err
-		}
+	err := s.withActiveChannel(ctx, uuid, func(op *channelOperation) error {
+		channel := op.channel
 
 		if channel.LockKey == nil || *channel.LockKey == "" {
 			return notFound("channel not created")
