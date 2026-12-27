@@ -485,9 +485,6 @@ func (s *ProtocolService) RealtimeState(ctx context.Context, uuid string) (Realt
 		if channel.LockKey == nil || *channel.LockKey == "" {
 			return notFound("channel not created")
 		}
-		if err := requireSuite(channel, ""); err != nil {
-			return err
-		}
 		output = buildRealtimeState(*channel)
 		return nil
 	})

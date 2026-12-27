@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -229,5 +230,136 @@ func writeSubscribeAndDiscardInitialState(t *testing.T, conn *websocket.Conn) {
 	var payload json.RawMessage
 	if err := conn.ReadJSON(&payload); err != nil {
 		t.Fatalf("read initial state: %v", err)
+	}
+}
+
+func TestWebSocketPQ1SubscriptionAndExpiry(t *testing.T) {
+	t.Parallel()
+	const suite = "MLKEM768-X25519"
+	var terminal atomic.Bool
+	server, hub := newWebSocketTestServer(t, stubProtocol{realtimeState: func(_ context.Context, uuid string) (service.RealtimeStateOutput, error) {
+		if terminal.Load() {
+			return service.RealtimeStateOutput{}, &service.ProtocolError{Code: "NOT_FOUND", Status: 404}
+		}
+		return service.RealtimeStateOutput{ChannelID: uuid, CryptoSuite: suite, State: "waiting", ExpiresAt: time.Now().Add(time.Hour)}, nil
+	}})
+	defer server.Close()
+	for _, bad := range []string{
+		`{"type":"subscribe","uuid":"test-channel"}`,
+		`{"type":"subscribe","uuid":"test-channel","cryptoSuite":null}`,
+		`{"type":"subscribe","uuid":"test-channel","uuid":"test-channel","cryptoSuite":"MLKEM768-X25519"}`,
+		`{"type":"ping","cryptoSuite":"MLKEM768-X25519","uuid":"test-channel"}`,
+	} {
+		conn := mustDialWebSocket(t, server.URL, "/api/ws/test-channel")
+		defer conn.Close()
+		_ = conn.SetReadDeadline(time.Now().Add(3 * time.Second))
+		if err := conn.WriteMessage(websocket.TextMessage, []byte(bad)); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := conn.ReadMessage(); !websocket.IsCloseError(err, realtime.CloseInvalidPayload) {
+			t.Fatalf("invalid frame: %v", err)
+		}
+	}
+	conn := mustDialWebSocket(t, server.URL, "/api/ws/test-channel")
+	defer conn.Close()
+	_ = conn.SetReadDeadline(time.Now().Add(4 * time.Second))
+	if err := conn.WriteJSON(map[string]string{"type": "subscribe", "uuid": "test-channel", "cryptoSuite": suite}); err != nil {
+		t.Fatal(err)
+	}
+	read := func(state string) {
+		t.Helper()
+		var msg map[string]any
+		if err := conn.ReadJSON(&msg); err != nil {
+			t.Fatal(err)
+		}
+		if msg["state"] != state || msg["cryptoSuite"] != suite {
+			t.Fatalf("state: %v", msg)
+		}
+	}
+	read("waiting")
+	publish := func(s realtime.StateSnapshot) {
+		t.Helper()
+		if err := hub.PublishState(context.Background(), s); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s := realtime.StateSnapshot{ChannelID: "test-channel", CryptoSuite: suite, State: "locked", ReceiverPubFpr: strings.Repeat("a", 64), ExpiresAt: time.Now().Add(time.Hour)}
+	publish(s)
+	read("locked")
+	s.State = "waiting"
+	publish(s)
+	s.CryptoSuite = ""
+	s.Version = 3
+	publish(s)
+	s.State = "delivered"
+	s.Version = 1
+	s.CryptoSuite = suite
+	s.ExpiresAt = time.Now().Add(400 * time.Millisecond)
+	publish(s)
+	read("delivered")
+	terminal.Store(true)
+	s.Version = 0
+	s.ExpiresAt = time.Now().Add(time.Hour)
+	publish(s)
+	var msg map[string]any
+	if err := conn.ReadJSON(&msg); err != nil || msg["type"] != "channel_closed" || msg["reason"] != "expired" || msg["cryptoSuite"] != nil {
+		t.Fatalf("expiry: %v %v", msg, err)
+	}
+}
+
+func TestWebSocketRechecksExpiryBeforeTerminalNotification(t *testing.T) {
+	t.Parallel()
+	var calls atomic.Int32
+	checked := make(chan struct{}, 1)
+	server, _ := newWebSocketTestServer(t, stubProtocol{realtimeState: func(_ context.Context, id string) (service.RealtimeStateOutput, error) {
+		if calls.Add(1) == 1 {
+			return service.RealtimeStateOutput{ChannelID: id, State: "locked", ExpiresAt: time.Now().Add(75 * time.Millisecond)}, nil
+		}
+		select {
+		case checked <- struct{}{}:
+		default:
+		}
+		return service.RealtimeStateOutput{ChannelID: id, State: "delivered", Version: 1, ExpiresAt: time.Now().Add(time.Hour)}, nil
+	}})
+	defer server.Close()
+	conn := mustDialWebSocket(t, server.URL, "/api/ws/test-channel")
+	defer conn.Close()
+	select {
+	case <-checked:
+	case <-time.After(3 * time.Second):
+		t.Fatal("no expiry recheck")
+	}
+	_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if err := conn.WriteJSON(map[string]string{"type": "subscribe", "uuid": "test-channel"}); err != nil {
+		t.Fatal(err)
+	}
+	var msg map[string]any
+	if err := conn.ReadJSON(&msg); err != nil || msg["state"] != "delivered" || msg["cryptoSuite"] != nil {
+		t.Fatalf("unexpected terminal state: %v %v", msg, err)
+	}
+}
+
+func TestWebSocketDeletionBeforeSubscribeOnlyDisconnects(t *testing.T) {
+	t.Parallel()
+	server, hub := newWebSocketTestServer(t, stubProtocol{realtimeState: func(_ context.Context, id string) (service.RealtimeStateOutput, error) {
+		return service.RealtimeStateOutput{ChannelID: id, CryptoSuite: "MLKEM768-X25519", State: "waiting", ExpiresAt: time.Now().Add(time.Hour)}, nil
+	}})
+	defer server.Close()
+	conn := mustDialWebSocket(t, server.URL, "/api/ws/test-channel")
+	defer conn.Close()
+	_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	// A heartbeat ensures registration has completed without subscribing.
+	if err := conn.WriteJSON(map[string]string{"type": "ping"}); err != nil {
+		t.Fatal(err)
+	}
+	var msg map[string]any
+	if err := conn.ReadJSON(&msg); err != nil || msg["type"] != "pong" {
+		t.Fatalf("heartbeat: %v %v", msg, err)
+	}
+	if err := hub.PublishClosed(context.Background(), "test-channel", realtime.CloseReasonDeleted); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := conn.ReadMessage(); !websocket.IsCloseError(err, realtime.CloseGoingAway) {
+		t.Fatalf("unbound client received a terminal frame: %v", err)
 	}
 }
