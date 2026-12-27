@@ -36,7 +36,12 @@ func (input LockCommitInput) Validate() error {
 	if !isLowerHex(input.LockProof, 64) {
 		return badRequest("invalid lockProof")
 	}
-	if !input.ReceiverPubJWK.Valid() {
+	if input.CryptoSuite == pqSuite {
+		key := input.ReceiverPubJWK
+		if !canonicalBytes(input.LockChallengeID, lockChallengeIDBytes) || !canonicalBytes(input.ReceiverPubRaw, 1216) || key.KTY != "" || key.N != "" || key.E != "" || key.ALG != "" || key.Ext || len(key.KeyOps) > 0 {
+			return badRequest("invalid pq1 receiver")
+		}
+	} else if input.CryptoSuite != "" || input.ReceiverPubRaw != "" || !input.ReceiverPubJWK.Valid() {
 		return badRequest("invalid receiverPubJwk")
 	}
 	if !isLowerHex(input.ReceiverPubFpr, 64) {
