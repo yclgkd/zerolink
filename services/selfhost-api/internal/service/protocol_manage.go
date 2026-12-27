@@ -896,6 +896,7 @@ func (s *ProtocolService) publishRealtimeState(ctx context.Context, state Realti
 	}
 
 	_ = s.publisher.PublishState(ctx, realtime.StateSnapshot{
+		CryptoSuite:     state.CryptoSuite,
 		ChannelID:       state.ChannelID,
 		State:           state.State,
 		Version:         state.Version,

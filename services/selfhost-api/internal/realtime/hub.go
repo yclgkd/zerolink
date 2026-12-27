@@ -31,6 +31,7 @@ const (
 )
 
 type StateSnapshot struct {
+	CryptoSuite     string
 	ChannelID       string
 	State           string
 	Version         int64
@@ -62,10 +63,14 @@ type Client struct {
 	subscribed bool
 }
 
+// SnapshotLookup returns an empty snapshot for confirmed expiry or deletion.
+type SnapshotLookup func(context.Context, string) (StateSnapshot, error)
+
 type channelGroup struct {
-	clients   map[*Client]struct{}
-	expiresAt time.Time
-	timer     *time.Timer
+	lookup  SnapshotLookup
+	clients map[*Client]struct{}
+	latest  StateSnapshot
+	timer   *time.Timer
 }
 
 type NopHub struct{}
@@ -81,10 +86,11 @@ func NewHub(logger *slog.Logger) *Hub {
 	}
 }
 
-func (h *Hub) Register(channelID string, conn *websocket.Conn) (*Client, error) {
+func (h *Hub) Register(initial StateSnapshot, conn *websocket.Conn, lookup SnapshotLookup) (*Client, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 
+	channelID := initial.ChannelID
 	if h.closed {
 		return nil, ErrConnectionLimitReached
 	}
@@ -92,7 +98,7 @@ func (h *Hub) Register(channelID string, conn *websocket.Conn) (*Client, error) 
 	group := h.channels[channelID]
 	if group == nil {
 		group = &channelGroup{
-			clients: make(map[*Client]struct{}),
+			clients: make(map[*Client]struct{}), lookup: lookup,
 		}
 		h.channels[channelID] = group
 	}
@@ -104,7 +110,11 @@ func (h *Hub) Register(channelID string, conn *websocket.Conn) (*Client, error) 
 		channelID: channelID,
 		conn:      conn,
 	}
+	if group.latest.ChannelID != "" && group.latest.CryptoSuite != initial.CryptoSuite {
+		return nil, errors.New("channel suite changed")
+	}
 	group.clients[client] = struct{}{}
+	h.updateLocked(group, initial)
 
 	return client, nil
 }
@@ -134,25 +144,14 @@ func (h *Hub) Unregister(client *Client) {
 }
 
 func (h *Hub) PublishState(_ context.Context, snapshot StateSnapshot) error {
-	clients := h.snapshotClients(snapshot.ChannelID)
-	if len(clients) == 0 {
+	h.mu.Lock()
+	updated := h.updateLocked(h.channels[snapshot.ChannelID], snapshot)
+	h.mu.Unlock()
+	if !updated {
 		return nil
 	}
-
-	h.setChannelExpiry(snapshot.ChannelID, snapshot.ExpiresAt)
-	message := stateChangedMessage{
-		Type:            "state_changed",
-		State:           snapshot.State,
-		Version:         snapshot.Version,
-		AdminMode:       snapshot.AdminMode,
-		SecurityProfile: snapshot.SecurityProfile,
-	}
-	if snapshot.ReceiverPubFpr != "" {
-		message.ReceiverPubFpr = snapshot.ReceiverPubFpr
-	}
-
-	for _, client := range clients {
-		if err := h.writeJSON(client, message); err != nil {
+	for _, client := range h.snapshotClients(snapshot.ChannelID) {
+		if err := h.writeLatest(client); err != nil {
 			h.closeClient(client, CloseChannelGone, "send failed")
 			h.Unregister(client)
 		}
@@ -173,6 +172,10 @@ func (h *Hub) PublishClosed(_ context.Context, channelID string, reason CloseRea
 	}
 
 	for _, client := range clients {
+		if !client.isSubscribed() {
+			h.closeClient(client, CloseGoingAway, "refresh channel")
+			continue
+		}
 		if err := h.writeJSON(client, message); err != nil {
 			h.logger.Debug("write websocket close payload", "channel_id", channelID, "error", err)
 		}
@@ -187,20 +190,47 @@ func (h *Hub) SendState(client *Client, snapshot StateSnapshot) error {
 		return nil
 	}
 
-	h.setChannelExpiry(snapshot.ChannelID, snapshot.ExpiresAt)
-
-	message := stateChangedMessage{
-		Type:            "state_changed",
-		State:           snapshot.State,
-		Version:         snapshot.Version,
-		AdminMode:       snapshot.AdminMode,
-		SecurityProfile: snapshot.SecurityProfile,
+	h.mu.Lock()
+	group := h.channels[client.channelID]
+	if group == nil || client.channelID != snapshot.ChannelID || group.latest.CryptoSuite != snapshot.CryptoSuite {
+		h.mu.Unlock()
+		return errors.New("channel mismatch")
 	}
-	if snapshot.ReceiverPubFpr != "" {
-		message.ReceiverPubFpr = snapshot.ReceiverPubFpr
+	if _, ok := group.clients[client]; !ok {
+		h.mu.Unlock()
+		return errors.New("channel gone")
 	}
+	h.updateLocked(group, snapshot)
+	h.mu.Unlock()
+	return h.writeLatest(client)
+}
 
-	return h.writeJSON(client, message)
+// Resolve the current state after waiting for earlier writes. A delayed
+// subscriber or publisher must never roll back the version or the expiry.
+func (h *Hub) writeLatest(client *Client) error {
+	client.writeMu.Lock()
+	defer client.writeMu.Unlock()
+	h.mu.RLock()
+	group := h.channels[client.channelID]
+	if group == nil {
+		h.mu.RUnlock()
+		return nil
+	}
+	_, active := group.clients[client]
+	snapshot := group.latest
+	h.mu.RUnlock()
+	if !active || !time.Now().Before(snapshot.ExpiresAt) {
+		return nil
+	}
+	deadline := time.Now().Add(writeDeadline)
+	if snapshot.ExpiresAt.Before(deadline) {
+		deadline = snapshot.ExpiresAt
+	}
+	_ = client.conn.SetWriteDeadline(deadline)
+	return client.conn.WriteJSON(stateChangedMessage{
+		Type: "state_changed", CryptoSuite: snapshot.CryptoSuite, State: snapshot.State, Version: snapshot.Version,
+		AdminMode: snapshot.AdminMode, SecurityProfile: snapshot.SecurityProfile, ReceiverPubFpr: snapshot.ReceiverPubFpr,
+	})
 }
 
 func (h *Hub) SendPong(client *Client) error {
@@ -299,44 +329,52 @@ func (h *Hub) releaseChannel(channelID string) []*Client {
 	return clients
 }
 
-func (h *Hub) setChannelExpiry(channelID string, expiresAt time.Time) {
-	if expiresAt.IsZero() {
-		return
-	}
-
-	h.mu.Lock()
-	defer h.mu.Unlock()
-
-	group := h.channels[channelID]
+// Waiting and locked both use version zero. Only delivery can change expiry.
+func (h *Hub) updateLocked(group *channelGroup, snapshot StateSnapshot) bool {
 	if group == nil {
-		return
+		return false
 	}
-
+	last := group.latest
+	// Registration may have observed a committed change before its broadcast.
+	if last == snapshot && time.Now().Before(last.ExpiresAt) {
+		return true
+	}
+	if last.ChannelID != "" && (last.CryptoSuite != snapshot.CryptoSuite || last.Version > snapshot.Version ||
+		(last.Version == snapshot.Version && (last.State != "waiting" || snapshot.State != "locked"))) {
+		return false
+	}
+	if last.ChannelID != "" && last.Version == snapshot.Version {
+		snapshot.ExpiresAt = last.ExpiresAt
+	}
+	group.latest = snapshot
 	if group.timer != nil {
 		group.timer.Stop()
-		group.timer = nil
 	}
-
-	group.expiresAt = expiresAt.UTC()
-	delay := time.Until(group.expiresAt)
-	if delay <= 0 {
-		go func() {
-			_ = h.PublishClosed(context.Background(), channelID, CloseReasonExpired)
-		}()
-		return
-	}
-
-	targetExpiry := group.expiresAt
-	group.timer = time.AfterFunc(delay, func() {
-		h.handleChannelExpiry(channelID, targetExpiry)
+	group.timer = time.AfterFunc(time.Until(snapshot.ExpiresAt), func() {
+		h.handleChannelExpiry(group, snapshot)
 	})
+	return true
 }
 
-func (h *Hub) handleChannelExpiry(channelID string, expected time.Time) {
+func (h *Hub) handleChannelExpiry(group *channelGroup, expected StateSnapshot) {
+	// A concurrent delivery can commit before its broadcast reaches the hub.
+	// Only a confirmed terminal read may trigger client-side key cleanup.
+	channelID := expected.ChannelID
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	current, err := group.lookup(ctx, channelID)
 	h.mu.Lock()
-	group := h.channels[channelID]
-	if group == nil || !group.expiresAt.Equal(expected) {
+	if h.channels[channelID] != group || group.latest != expected {
 		h.mu.Unlock()
+		return
+	}
+	if err == nil && current.ChannelID == channelID && time.Now().Before(current.ExpiresAt) && h.updateLocked(group, current) {
+		h.mu.Unlock()
+		for _, client := range h.snapshotClients(channelID) {
+			if err := h.writeLatest(client); err != nil {
+				h.closeClient(client, CloseGoingAway, "send failed")
+			}
+		}
 		return
 	}
 
@@ -355,6 +393,10 @@ func (h *Hub) handleChannelExpiry(channelID string, expected time.Time) {
 		Reason: string(CloseReasonExpired),
 	}
 	for _, client := range clients {
+		if err != nil || current.ChannelID != "" || !client.isSubscribed() {
+			h.closeClient(client, CloseGoingAway, "refresh channel")
+			continue
+		}
 		if err := h.writeJSON(client, message); err != nil {
 			h.logger.Debug("write websocket close payload", "channel_id", channelID, "error", err)
 		}
@@ -397,6 +439,7 @@ func (h *Hub) closeClient(client *Client, code int, reason string) {
 }
 
 type stateChangedMessage struct {
+	CryptoSuite     string `json:"cryptoSuite,omitempty"`
 	Type            string `json:"type"`
 	State           string `json:"state"`
 	Version         int64  `json:"version"`

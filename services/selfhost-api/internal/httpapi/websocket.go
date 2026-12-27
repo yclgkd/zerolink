@@ -1,7 +1,7 @@
 package httpapi
 
 import (
-	"encoding/json"
+	"context"
 	"errors"
 	"log/slog"
 	"net"
@@ -17,8 +17,9 @@ import (
 const wsSubscribeTimeout = 5 * time.Second
 
 type wsClientMessage struct {
-	Type string `json:"type"`
-	UUID string `json:"uuid,omitempty"`
+	CryptoSuite string `json:"cryptoSuite,omitempty"`
+	Type        string `json:"type"`
+	UUID        string `json:"uuid,omitempty"`
 }
 
 func websocketHandler(
@@ -45,11 +46,16 @@ func websocketHandler(
 		}
 
 		uuid := r.PathValue("uuid")
-		if _, err := protocolService.RealtimeState(r.Context(), uuid); err != nil {
+		initial, err := protocolService.RealtimeState(r.Context(), uuid)
+		if err != nil {
 			writeProtocolError(logger, w, err)
 			return
 		}
 
+		if initial.ChannelID != uuid {
+			writeError(logger, w, http.StatusNotFound, "NOT_FOUND", "channel gone")
+			return
+		}
 		upgrader := websocket.Upgrader{
 			CheckOrigin: func(request *http.Request) bool {
 				return websocketOriginAllowed(request, normalizedAllowedOrigin)
@@ -64,7 +70,14 @@ func websocketHandler(
 			return
 		}
 
-		client, err := hub.Register(uuid, conn)
+		client, err := hub.Register(toRealtimeSnapshot(initial), conn, func(ctx context.Context, id string) (realtime.StateSnapshot, error) {
+			current, err := protocolService.RealtimeState(ctx, id)
+			var pe *service.ProtocolError
+			if errors.As(err, &pe) && pe.Status == http.StatusNotFound {
+				return realtime.StateSnapshot{}, nil
+			}
+			return toRealtimeSnapshot(current), err
+		})
 		if err != nil {
 			_ = conn.WriteControl(
 				websocket.CloseMessage,
@@ -111,8 +124,8 @@ func websocketHandler(
 
 			switch msg.Type {
 			case "subscribe":
-				if msg.UUID != uuid {
-					hub.CloseClient(client, realtime.CloseInvalidPayload, "uuid mismatch")
+				if msg.UUID != uuid || initial.CryptoSuite != msg.CryptoSuite {
+					hub.CloseClient(client, realtime.CloseInvalidPayload, "channel mismatch")
 					return
 				}
 
@@ -122,6 +135,10 @@ func websocketHandler(
 					return
 				}
 
+				if snapshot.ChannelID != uuid || snapshot.CryptoSuite != msg.CryptoSuite {
+					hub.CloseClient(client, realtime.CloseInvalidPayload, "channel mismatch")
+					return
+				}
 				hub.Subscribe(client)
 				_ = conn.SetReadDeadline(time.Time{})
 				if err := hub.SendState(client, toRealtimeSnapshot(snapshot)); err != nil {
@@ -143,7 +160,7 @@ func websocketHandler(
 
 func parseWebSocketClientMessage(payload []byte) (wsClientMessage, bool) {
 	var msg wsClientMessage
-	if err := json.Unmarshal(payload, &msg); err != nil {
+	if err := decodeChannelJSON(payload, &msg); err != nil {
 		return wsClientMessage{}, false
 	}
 
@@ -151,7 +168,7 @@ func parseWebSocketClientMessage(payload []byte) (wsClientMessage, bool) {
 	case "subscribe":
 		return msg, msg.UUID != ""
 	case "ping":
-		return msg, true
+		return msg, msg.UUID == "" && msg.CryptoSuite == ""
 	default:
 		return wsClientMessage{}, false
 	}
@@ -168,6 +185,7 @@ func websocketOriginAllowed(r *http.Request, allowedOrigin string) bool {
 
 func toRealtimeSnapshot(state service.RealtimeStateOutput) realtime.StateSnapshot {
 	return realtime.StateSnapshot{
+		CryptoSuite:     state.CryptoSuite,
 		ChannelID:       state.ChannelID,
 		State:           state.State,
 		Version:         state.Version,

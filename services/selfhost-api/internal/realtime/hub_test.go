@@ -1,9 +1,11 @@
 package realtime
 
 import (
+	"context"
 	"io"
 	"log/slog"
 	"testing"
+	"time"
 
 	"github.com/gorilla/websocket"
 )
@@ -39,12 +41,12 @@ func TestHubRegisterEnforcesPerChannelConnectionLimit(t *testing.T) {
 	hub := NewHub(slog.New(slog.NewTextHandler(io.Discard, nil)))
 
 	for index := 0; index < maxConnectionsPerChannel; index += 1 {
-		if _, err := hub.Register("channel-1", &websocket.Conn{}); err != nil {
+		if _, err := hub.Register(StateSnapshot{ChannelID: "channel-1", ExpiresAt: time.Now().Add(time.Hour)}, &websocket.Conn{}, func(context.Context, string) (StateSnapshot, error) { return StateSnapshot{}, nil }); err != nil {
 			t.Fatalf("Register() at index %d returned error: %v", index, err)
 		}
 	}
 
-	if _, err := hub.Register("channel-1", &websocket.Conn{}); err != ErrConnectionLimitReached {
+	if _, err := hub.Register(StateSnapshot{ChannelID: "channel-1", ExpiresAt: time.Now().Add(time.Hour)}, &websocket.Conn{}, func(context.Context, string) (StateSnapshot, error) { return StateSnapshot{}, nil }); err != ErrConnectionLimitReached {
 		t.Fatalf("Register() overflow error = %v, want %v", err, ErrConnectionLimitReached)
 	}
 }
