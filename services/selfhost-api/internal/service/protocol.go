@@ -14,6 +14,7 @@ import (
 	"github.com/yclgkd/ZeroLink/services/selfhost-api/internal/config"
 	"github.com/yclgkd/ZeroLink/services/selfhost-api/internal/realtime"
 	"github.com/yclgkd/ZeroLink/services/selfhost-api/internal/store"
+	"github.com/yclgkd/ZeroLink/services/selfhost-api/internal/store/filestore"
 	"github.com/yclgkd/ZeroLink/services/selfhost-api/internal/webauthn"
 )
 
@@ -70,14 +71,18 @@ func (e *ProtocolError) Unwrap() error {
 	return e.Cause
 }
 
+type CompletedFileVerifier interface {
+	VerifyCompletedFile(context.Context, string, filestore.MultipartFileRef) error
+}
 type ProtocolConfig struct {
-	Crypto            config.CryptoPolicy
-	RPID              string
-	RPOrigin          string
-	CommitTokenSecret string
-	Verifier          webauthn.Verifier
-	Publisher         realtime.Publisher
-	File              FilePolicy
+	CompletedFileVerifier CompletedFileVerifier
+	Crypto                config.CryptoPolicy
+	RPID                  string
+	RPOrigin              string
+	CommitTokenSecret     string
+	Verifier              webauthn.Verifier
+	Publisher             realtime.Publisher
+	File                  FilePolicy
 }
 
 type FilePolicy struct {
@@ -89,17 +94,18 @@ type FilePolicy struct {
 }
 
 type ProtocolService struct {
-	cryptoPolicy      config.CryptoPolicy
-	db                *store.Database
-	verifier          webauthn.Verifier
-	rpID              string
-	rpOrigin          string
-	commitTokenSecret string
-	publisher         realtime.Publisher
-	filePolicy        FilePolicy
-	now               func() time.Time
-	randomRead        func([]byte) (int, error)
-	rateLimiter       *protocolRateLimiter
+	completedFileVerifier CompletedFileVerifier
+	cryptoPolicy          config.CryptoPolicy
+	db                    *store.Database
+	verifier              webauthn.Verifier
+	rpID                  string
+	rpOrigin              string
+	commitTokenSecret     string
+	publisher             realtime.Publisher
+	filePolicy            FilePolicy
+	now                   func() time.Time
+	randomRead            func([]byte) (int, error)
+	rateLimiter           *protocolRateLimiter
 }
 
 type CreateBeginInput struct {
@@ -199,17 +205,18 @@ func NewProtocolService(db *store.Database, cfg ProtocolConfig) Protocol {
 	}
 
 	return &ProtocolService{
-		cryptoPolicy:      cfg.Crypto,
-		db:                db,
-		verifier:          verifier,
-		rpID:              cfg.RPID,
-		rpOrigin:          strings.TrimRight(cfg.RPOrigin, "/"),
-		commitTokenSecret: strings.TrimSpace(cfg.CommitTokenSecret),
-		publisher:         cfg.Publisher,
-		filePolicy:        cfg.File,
-		now:               func() time.Time { return time.Now().UTC() },
-		randomRead:        rand.Read,
-		rateLimiter:       newProtocolRateLimiter(),
+		cryptoPolicy:          cfg.Crypto,
+		completedFileVerifier: cfg.CompletedFileVerifier,
+		db:                    db,
+		verifier:              verifier,
+		rpID:                  cfg.RPID,
+		rpOrigin:              strings.TrimRight(cfg.RPOrigin, "/"),
+		commitTokenSecret:     strings.TrimSpace(cfg.CommitTokenSecret),
+		publisher:             cfg.Publisher,
+		filePolicy:            cfg.File,
+		now:                   func() time.Time { return time.Now().UTC() },
+		randomRead:            rand.Read,
+		rateLimiter:           newProtocolRateLimiter(),
 	}
 }
 
