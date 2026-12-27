@@ -715,6 +715,10 @@ func (s *ProtocolService) applyDelivery(
 	if expireAt != nil {
 		expiresAt = unixMilliToTime(*expireAt)
 	}
+	// Keep the signed intent intact. Only the stored access deadline is capped.
+	if sunset := s.cryptoPolicy.RSASunsetAt; channel.CryptoSuite == store.CryptoSuiteRSA && !sunset.IsZero() && sunset.Before(expiresAt) {
+		expiresAt = sunset
+	}
 	if !expiresAt.After(now) {
 		return timestampOutOfRange("effective expiry must be in the future")
 	}

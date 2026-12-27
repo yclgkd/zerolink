@@ -218,7 +218,14 @@ func NewRouter(deps Dependencies) http.Handler {
 	mux.HandleFunc("/healthz", methodOnly(http.MethodGet, logger, healthHandler(deps.Services.Health.Live, logger)))
 	mux.HandleFunc("/readyz", methodOnly(http.MethodGet, logger, readyHandler(deps.Services.Health, logger)))
 	mux.HandleFunc("/api/crypto_policy", methodOnly(http.MethodGet, logger, func(w http.ResponseWriter, _ *http.Request) {
-		writeJSON(logger, w, http.StatusOK, map[string]any{"ok": true, "createPolicy": deps.Crypto.Mode(), "serverTime": time.Now().UnixMilli(), "rsaSunsetAt": nil})
+		var sunset *int64
+		if !deps.Crypto.RSASunsetAt.IsZero() {
+			ms := deps.Crypto.RSASunsetAt.UnixMilli()
+			sunset = &ms
+		}
+		writeJSON(logger, w, http.StatusOK, map[string]any{
+			"ok": true, "createPolicy": deps.Crypto.Mode(), "serverTime": time.Now().UnixMilli(), "rsaSunsetAt": sunset,
+		})
 	}))
 	mux.HandleFunc("/api/file_policy", methodOnly(http.MethodGet, logger, filePolicyHandler(deps.FilePolicy, logger)))
 	mux.HandleFunc("/api/file/initiate", methodOnly(http.MethodPost, logger, fileInitiateHandler(deps.Services.Protocol, deps.FileStore, deps.FilePolicy, proxyTargets, deps.TrustedProxyCIDRs, fileInitiateRateLimiter, logger, maxCompoundCommitBodyBytes)))
