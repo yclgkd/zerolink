@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/yclgkd/ZeroLink/services/selfhost-api/internal/config"
 	"github.com/yclgkd/ZeroLink/services/selfhost-api/internal/realtime"
 	"github.com/yclgkd/ZeroLink/services/selfhost-api/internal/service"
 	"github.com/yclgkd/ZeroLink/services/selfhost-api/internal/store/filestore"
@@ -1407,5 +1408,22 @@ func TestPQ1CreateRouteAndDefaultPolicy(t *testing.T) {
 		if res.Code != test.status {
 			t.Fatalf("status %d want %d", res.Code, test.status)
 		}
+	}
+}
+
+func TestIndependentRSASunsetPolicy(t *testing.T) {
+	at := time.UnixMilli(1800000000123)
+	router := NewRouter(Dependencies{
+		Crypto:   config.CryptoPolicy{CreatePolicy: "pq-only", RSASunsetAt: at},
+		Services: service.New(stubChecker{}, webauthn.NoopVerifier{}, realtime.NopHub{}, stubProtocol{}, slog.Default()),
+	})
+	res := httptest.NewRecorder()
+	router.ServeHTTP(res, httptest.NewRequest(http.MethodGet, "/api/crypto_policy", nil))
+	var policy struct {
+		CreatePolicy string
+		RSASunsetAt  int64
+	}
+	if res.Code != 200 || res.Header().Get("Cache-Control") != "no-store" || json.Unmarshal(res.Body.Bytes(), &policy) != nil || policy.CreatePolicy != "pq-only" || policy.RSASunsetAt != at.UnixMilli() {
+		t.Fatalf("policy response %s", res.Body)
 	}
 }

@@ -12,6 +12,14 @@ This guide runs the published ZeroLink self-hosted stack from GitHub Container R
 - `garage` *(optional, via `--profile storage`)*: S3-compatible object store for encrypted multipart file chunks
 - `migrate`: one-shot migration job
 
+## Channel policy for v0.9
+
+Stop the old API before migrating. Run the packaged migration job before starting the new API. Migration 000006 preserves existing RSA records, signed payloads and object keys. Keep a single API instance on this database. Check `GET /api/crypto_policy` after startup.
+
+- `CRYPTO_CREATE_POLICY` defaults to `dual`. Choose `pq-only` or `rsa-only` to restrict creation. Existing channels keep their suite and normal expiry. Self-hosted installations have no automatic RSA retirement date.
+- With `pq-only`, optionally set `RSA_SUNSET_AT` to a UTC instant in `YYYY-MM-DDTHH:mm:ss[.SSS]Z` format. Omit the variable to keep normal expiry. Invalid combinations prevent startup. The API shortens RSA expiry in PostgreSQL without changing signed delivery metadata. Removing the setting does not restore shortened lifetimes or resurrect expired channels. Physical deletion follows the cleanup schedule.
+- The API checks previously issued S3 direct URLs before accepting a cutoff. On first upgrade, existing RSA records or tombstones trigger a one-time 15-minute safety window because prior URL expirations are unknown. Subsequent direct grants record their latest expiry. If startup reports a conflict, keep the old API stopped and wait until the reported time or choose a later cutoff. A binary that issues untracked URLs cannot safely run against this database.
+
 ## Realtime Behavior
 
 - `/api/ws/:uuid` is implemented for single-node self-host runs

@@ -69,7 +69,7 @@ func New(ctx context.Context, cfg config.Config, logger *slog.Logger) (*Runtime,
 		completedFileVerifier = s3Store
 		multipartStore = s3Store
 	}
-	if err := db.PrepareRSASunset(ctx, time.Time{}, time.Now().UTC()); err != nil {
+	if err := db.PrepareRSASunset(ctx, cfg.Crypto.RSASunsetAt, time.Now().UTC()); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("prepare RSA expiry: %w", err)
 	}
