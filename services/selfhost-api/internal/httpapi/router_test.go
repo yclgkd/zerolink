@@ -1368,3 +1368,32 @@ func TestLimitMalformedJSONBeforeDecoding(t *testing.T) {
 		}
 	}
 }
+
+func TestPQ1CreateRouteAndDefaultPolicy(t *testing.T) {
+	router := newTestRouter(stubChecker{}, stubProtocol{createBegin: func(_ context.Context, in service.CreateBeginInput) (service.CreateBeginOutput, error) {
+		return service.CreateBeginOutput{OK: true, UUID: in.UUID, CryptoSuite: in.CryptoSuite}, nil
+	}})
+	res := httptest.NewRecorder()
+	router.ServeHTTP(res, httptest.NewRequest(http.MethodGet, "/api/crypto_policy", nil))
+	var policy map[string]any
+	if res.Code != 200 || res.Header().Get("Cache-Control") != "no-store" || json.Unmarshal(res.Body.Bytes(), &policy) != nil || policy["createPolicy"] != "dual" || policy["serverTime"] == nil || !strings.Contains(res.Body.String(), `"rsaSunsetAt":null`) {
+		t.Fatal("invalid self-host policy")
+	}
+	const id = "aaaaaaaaaaaaaaaaaaaaa"
+	const body = `{"uuid":"aaaaaaaaaaaaaaaaaaaaa","timestamp":1,"securityProfile":"quick","cryptoSuite":"MLKEM768-X25519","ttl":3600000}`
+	for _, test := range []struct {
+		path, raw string
+		status    int
+	}{
+		{"/api/pq1/create_begin/", body, 200},
+		{"/api/create_begin/", body, 409},
+		{"/api/pq1/create_begin/", strings.Replace(body, `"cryptoSuite":"MLKEM768-X25519",`, "", 1), 400},
+		{"/api/pq1/create_begin/", strings.Replace(body, `,"ttl":3600000`, "", 1), 400},
+	} {
+		res := httptest.NewRecorder()
+		router.ServeHTTP(res, httptest.NewRequest(http.MethodPost, test.path+id, strings.NewReader(test.raw)))
+		if res.Code != test.status {
+			t.Fatalf("status %d want %d", res.Code, test.status)
+		}
+	}
+}

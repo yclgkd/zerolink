@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/yclgkd/ZeroLink/services/selfhost-api/internal/config"
 	"github.com/yclgkd/ZeroLink/services/selfhost-api/internal/realtime"
 	"github.com/yclgkd/ZeroLink/services/selfhost-api/internal/store"
 	"github.com/yclgkd/ZeroLink/services/selfhost-api/internal/webauthn"
@@ -70,6 +71,7 @@ func (e *ProtocolError) Unwrap() error {
 }
 
 type ProtocolConfig struct {
+	Crypto            config.CryptoPolicy
 	RPID              string
 	RPOrigin          string
 	CommitTokenSecret string
@@ -87,6 +89,7 @@ type FilePolicy struct {
 }
 
 type ProtocolService struct {
+	cryptoPolicy      config.CryptoPolicy
 	db                *store.Database
 	verifier          webauthn.Verifier
 	rpID              string
@@ -100,6 +103,7 @@ type ProtocolService struct {
 }
 
 type CreateBeginInput struct {
+	CryptoSuite     string `json:"cryptoSuite,omitempty"`
 	UUID            string `json:"uuid"`
 	Timestamp       *int64 `json:"timestamp"`
 	SecurityProfile string `json:"securityProfile"`
@@ -107,11 +111,14 @@ type CreateBeginInput struct {
 }
 
 type CreateBeginOutput struct {
+	CryptoSuite     string         `json:"cryptoSuite,omitempty"`
+	UUID            string         `json:"uuid,omitempty"`
 	OK              bool           `json:"ok"`
 	CreationOptions map[string]any `json:"creationOptions"`
 }
 
 type CreateFinishInput struct {
+	CryptoSuite   string             `json:"cryptoSuite,omitempty"`
 	AdminMode     string             `json:"adminMode"`
 	UUID          string             `json:"uuid"`
 	Attestation   *AttestationJSON   `json:"attestation,omitempty"`
@@ -121,20 +128,26 @@ type CreateFinishInput struct {
 }
 
 type CreateFinishOutput struct {
-	OK        bool   `json:"ok"`
-	ShareURL  string `json:"shareUrl"`
-	ManageURL string `json:"manageUrl"`
+	CryptoSuite string `json:"cryptoSuite,omitempty"`
+	UUID        string `json:"uuid,omitempty"`
+	OK          bool   `json:"ok"`
+	ShareURL    string `json:"shareUrl"`
+	ManageURL   string `json:"manageUrl"`
 }
 
 type PublicStatusOutput struct {
-	OK              bool   `json:"ok"`
-	State           string `json:"state"`
-	AdminMode       string `json:"adminMode"`
-	SecurityProfile string `json:"securityProfile"`
-	ReceiverPubFpr  string `json:"receiverPubFpr,omitempty"`
+	CryptoSuite     string    `json:"cryptoSuite,omitempty"`
+	Version         *int64    `json:"version,omitempty"`
+	ExpiresAt       time.Time `json:"-"`
+	OK              bool      `json:"ok"`
+	State           string    `json:"state"`
+	AdminMode       string    `json:"adminMode"`
+	SecurityProfile string    `json:"securityProfile"`
+	ReceiverPubFpr  string    `json:"receiverPubFpr,omitempty"`
 }
 
 type RealtimeStateOutput struct {
+	CryptoSuite     string
 	ChannelID       string
 	State           string
 	Version         int64
@@ -186,6 +199,7 @@ func NewProtocolService(db *store.Database, cfg ProtocolConfig) Protocol {
 	}
 
 	return &ProtocolService{
+		cryptoPolicy:      cfg.Crypto,
 		db:                db,
 		verifier:          verifier,
 		rpID:              cfg.RPID,
@@ -216,6 +230,7 @@ func (s *ProtocolService) CreateBegin(ctx context.Context, input CreateBeginInpu
 	}
 
 	challenge := encodeBase64URL(challengeBuffer)
+	var expiredDuplicate bool
 
 	err = s.db.WithChannelTx(ctx, input.UUID, func(ctx context.Context, tx *store.ChannelTx) error {
 		tombstone, err := tx.GetTerminalTombstone(ctx)
@@ -223,7 +238,7 @@ func (s *ProtocolService) CreateBegin(ctx context.Context, input CreateBeginInpu
 			return err
 		}
 		if tombstone != nil {
-			return lockForbidden("channel already exists")
+			return notFound("channel not found")
 		}
 
 		existing, err := tx.GetChannel(ctx)
@@ -231,14 +246,20 @@ func (s *ProtocolService) CreateBegin(ctx context.Context, input CreateBeginInpu
 			return err
 		}
 		if existing != nil {
-			if existing.Expired(now) {
-				if _, err := tx.FinalizeTerminalState(ctx, store.TerminalReasonExpired, now); err != nil {
-					return err
-				}
+			if existing.Expired(s.now()) {
+				expiredDuplicate = true
+				_, err := tx.FinalizeTerminalState(ctx, store.TerminalReasonExpired, s.now())
+				return err
+			}
+			if err := matchSuite(existing, input.CryptoSuite); err != nil {
+				return err
 			}
 			return lockForbidden("channel already exists")
 		}
 
+		if err := s.checkCreation(input.CryptoSuite); err != nil {
+			return err
+		}
 		adminMode := store.AdminModeWebAuthn
 		lockKeyPlaceholder := ""
 		placeholderCredential, err := json.Marshal(webAuthnStoredCredential{
@@ -252,6 +273,7 @@ func (s *ProtocolService) CreateBegin(ctx context.Context, input CreateBeginInpu
 		}
 
 		if _, err := tx.SaveChannel(ctx, store.Channel{
+			CryptoSuite:     input.CryptoSuite,
 			UUID:            input.UUID,
 			State:           store.ChannelStateWaiting,
 			CreatedAt:       now,
@@ -280,8 +302,13 @@ func (s *ProtocolService) CreateBegin(ctx context.Context, input CreateBeginInpu
 		return CreateBeginOutput{}, mapProtocolError(err)
 	}
 
+	if expiredDuplicate {
+		return CreateBeginOutput{}, notFound("channel not found")
+	}
 	return CreateBeginOutput{
-		OK: true,
+		CryptoSuite: input.CryptoSuite,
+		UUID:        ternary(input.CryptoSuite == pqSuite, input.UUID, ""),
+		OK:          true,
 		CreationOptions: map[string]any{
 			"challenge": challenge,
 			"rp": map[string]any{
@@ -329,6 +356,12 @@ func (s *ProtocolService) CreateFinish(ctx context.Context, input CreateFinishIn
 			return notFound("channel not found")
 		}
 
+		if err := matchSuite(channel, input.CryptoSuite); err != nil {
+			return err
+		}
+		if err := s.checkCreation(input.CryptoSuite); err != nil {
+			return err
+		}
 		if channel.LockKey != nil && *channel.LockKey != "" {
 			return lockForbidden("channel already finalized")
 		}
@@ -342,6 +375,12 @@ func (s *ProtocolService) CreateFinish(ctx context.Context, input CreateFinishIn
 			return err
 		}
 
+		if channel.Expired(s.now()) {
+			return notFound("channel expired")
+		}
+		if err := s.checkCreation(input.CryptoSuite); err != nil {
+			return err
+		}
 		adminMode := store.AdminMode(input.AdminMode)
 		channel.AdminMode = &adminMode
 		channel.AdminCredential = adminCredential
@@ -360,10 +399,13 @@ func (s *ProtocolService) CreateFinish(ctx context.Context, input CreateFinishIn
 		return CreateFinishOutput{}, mapProtocolError(err)
 	}
 
+	path := ternary(input.CryptoSuite == pqSuite, "pq1/", "") + input.UUID
 	return CreateFinishOutput{
-		OK:        true,
-		ShareURL:  fmt.Sprintf("%s/s/%s", s.rpOrigin, input.UUID),
-		ManageURL: fmt.Sprintf("%s/m/%s", s.rpOrigin, input.UUID),
+		CryptoSuite: input.CryptoSuite,
+		UUID:        ternary(input.CryptoSuite == pqSuite, input.UUID, ""),
+		OK:          true,
+		ShareURL:    fmt.Sprintf("%s/s/%s", s.rpOrigin, path),
+		ManageURL:   fmt.Sprintf("%s/m/%s", s.rpOrigin, path),
 	}, nil
 }
 
@@ -389,16 +431,24 @@ func (s *ProtocolService) PublicStatus(ctx context.Context, uuid string) (Public
 			return err
 		}
 
+		if channel.LockKey == nil || *channel.LockKey == "" {
+			return notFound("channel not created")
+		}
 		adminMode := string(store.AdminModeWebAuthn)
 		if channel.AdminMode != nil && *channel.AdminMode != "" {
 			adminMode = string(*channel.AdminMode)
 		}
 
 		output = PublicStatusOutput{
+			CryptoSuite:     suiteForWire(channel),
+			ExpiresAt:       channel.ExpiresAt,
 			OK:              true,
 			State:           string(channel.State),
 			AdminMode:       adminMode,
 			SecurityProfile: string(channel.SecurityProfile),
+		}
+		if output.CryptoSuite == pqSuite {
+			output.Version = &channel.Version
 		}
 		if channel.ReceiverPubFpr != nil {
 			output.ReceiverPubFpr = *channel.ReceiverPubFpr
@@ -432,6 +482,12 @@ func (s *ProtocolService) RealtimeState(ctx context.Context, uuid string) (Realt
 			return err
 		}
 
+		if channel.LockKey == nil || *channel.LockKey == "" {
+			return notFound("channel not created")
+		}
+		if err := requireSuite(channel, ""); err != nil {
+			return err
+		}
 		output = buildRealtimeState(*channel)
 		return nil
 	})
@@ -453,6 +509,9 @@ func validateCreateBeginInput(input CreateBeginInput) (int64, error) {
 		return 0, badRequest("invalid security profile")
 	}
 
+	if input.CryptoSuite == pqSuite && input.TTL == nil {
+		return 0, badRequest("ttl required")
+	}
 	if input.TTL == nil {
 		return channelTTLOneHourMS, nil
 	}
@@ -471,6 +530,9 @@ func validateCreateFinishInput(input CreateFinishInput) error {
 	}
 	if input.Timestamp == nil || *input.Timestamp < 0 {
 		return badRequest("invalid timestamp")
+	}
+	if input.CryptoSuite == pqSuite && !validPQ1Registration(input) {
+		return badRequest("invalid pq1 registration")
 	}
 	if !isBase64URL(input.LockKeyB64u) {
 		return badRequest("invalid lockKeyB64u")
@@ -650,6 +712,7 @@ func ternary[T any](condition bool, left T, right T) T {
 
 func buildRealtimeState(channel store.Channel) RealtimeStateOutput {
 	return RealtimeStateOutput{
+		CryptoSuite:     suiteForWire(&channel),
 		ChannelID:       channel.UUID,
 		State:           string(channel.State),
 		Version:         channel.Version,

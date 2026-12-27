@@ -13,6 +13,7 @@ import (
 )
 
 type Config struct {
+	Crypto            CryptoPolicy
 	AppEnv            string
 	LogLevel          slog.Level
 	HTTP              HTTPConfig
@@ -123,7 +124,12 @@ func LoadFromEnv(lookup func(string) (string, bool)) (Config, error) {
 		return Config{}, err
 	}
 
+	crypto, err := loadCryptoPolicy(lookup)
+	if err != nil {
+		return Config{}, err
+	}
 	return Config{
+		Crypto:            crypto,
 		AppEnv:            appEnv,
 		LogLevel:          logLevel,
 		HTTP:              httpCfg,
