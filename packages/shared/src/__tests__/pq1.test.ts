@@ -5,6 +5,7 @@ import { computeIntentHash } from '../canonical.ts';
 import { CRYPTO_SUITE } from '../constants.ts';
 import {
   Pq1CompoundBeginResponseSchema,
+  Pq1CreateBeginResponseSchema,
   Pq1DecryptFetchSchema,
   Pq1LockCommitSchema,
   Pq1UpdateIntentSchema,
@@ -124,6 +125,32 @@ describe('pq1 contract freeze', () => {
         PublicStatusResponseSchema
       )
     ).toThrow();
+  });
+
+  it('accepts the ES256 creation algorithm without relaxing protocol numbers', () => {
+    const response = {
+      ok: true,
+      uuid,
+      cryptoSuite: PQ1,
+      creationOptions: {
+        pubKeyCredParams: [{ type: 'public-key', alg: -7 }],
+        timeout: 60000,
+      },
+    };
+    const raw = JSON.stringify(response);
+    const parse = (body: string) => parseChannelJson(body, PQ1, Pq1CreateBeginResponseSchema);
+    expect(parse(raw)).toEqual(response);
+    for (const invalid of [
+      raw.replace('-7', '-7.0'),
+      raw.replace('-7', '-257'),
+      raw.replace('60000', '-7'),
+      raw.replace('60000', '-1'),
+      raw.replace('pubKeyCredParams', 'other'),
+      raw.replace('public-key', 'other'),
+      raw.replace('"alg":', '"alg":-7,"alg":'),
+    ])
+      expect(() => parse(invalid)).toThrow();
+    expect(() => parseChannelJson(raw, PQ1, { parse: (value: unknown) => value })).toThrow();
   });
 
   it('rejects escaped duplicate names at any depth, unsafe numbers and mixed fields', () => {

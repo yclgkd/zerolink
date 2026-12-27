@@ -12,6 +12,7 @@ import {
   Pq1ChunkSchema,
   type Pq1Context,
   Pq1ContextSchema,
+  Pq1CreateBeginResponseSchema,
   Pq1CreateFinishResponseSchema,
   Pq1DecryptFetchSchema,
   Pq1DigestSchema,
@@ -52,7 +53,12 @@ export function parseChannelJson<T>(
   schema: { parse(value: unknown): T }
 ): T {
   if (expected === CRYPTO_SUITE.RSA) return schema.parse(parseUniqueJson(raw, pqFields, false));
-  const value = parseUniqueJson(raw, rsaFields, true);
+  const value = parseUniqueJson(
+    raw,
+    rsaFields,
+    true,
+    Object.is(schema, Pq1CreateBeginResponseSchema)
+  );
   if (
     expected !== CRYPTO_SUITE.PQ1 ||
     !value ||

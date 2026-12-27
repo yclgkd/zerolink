@@ -58,9 +58,20 @@ function sortKeys(value: unknown): unknown {
 export function parseUniqueJson(
   raw: string,
   forbidden: ReadonlySet<string>,
-  strictNumbers: boolean
+  strictNumbers: boolean,
+  creationResponse = false
 ): unknown {
   const parsed: unknown = JSON.parse(raw);
+  // WebAuthn uses the signed COSE identifier -7 for ES256. Allow exactly
+  // that token once when the parsed creation options account for it.
+  const params = (parsed as { creationOptions?: { pubKeyCredParams?: unknown } } | null)
+    ?.creationOptions?.pubKeyCredParams;
+  let es256 =
+    creationResponse &&
+    Array.isArray(params) &&
+    params.length === 1 &&
+    params[0]?.type === 'public-key' &&
+    params[0]?.alg === -7;
   const scopes: Set<string>[] = [];
   const tokens = /"[^"\\]*(?:\\.[^"\\]*)*"\s*:?|[{}]|-?[0-9][0-9.eE+-]*/gu;
   for (const [token] of raw.matchAll(tokens)) {
@@ -72,6 +83,8 @@ export function parseUniqueJson(
       if (!scope || scope.has(key) || key === '__proto__' || forbidden.has(key))
         throw new Error('Invalid protocol field');
       scope.add(key);
+    } else if (token === '-7' && es256) {
+      es256 = false;
     } else if (
       strictNumbers &&
       token[0] !== '"' &&
