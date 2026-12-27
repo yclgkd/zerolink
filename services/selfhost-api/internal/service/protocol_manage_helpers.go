@@ -60,6 +60,9 @@ func (input CompoundCommitInput) Validate() error {
 	if !isLowerHex(input.IntentHash, 64) {
 		return badRequest("invalid intentHash")
 	}
+	if input.CryptoSuite != input.Intent.CryptoSuite || (input.CryptoSuite == pqSuite && input.UUID != input.Intent.UUID) {
+		return badRequest("invalid compound intent binding")
+	}
 	if err := input.Intent.Validate(); err != nil {
 		return err
 	}
@@ -71,10 +74,13 @@ func (input CompoundCommitInput) Validate() error {
 		if input.AdminMode != "" || softkeyProvided {
 			return badRequest("invalid compound commit payload")
 		}
-		if !input.Assertion.Valid() {
+		if !input.Assertion.Valid() || (input.CryptoSuite == pqSuite && !input.Assertion.validPQ1()) {
 			return badRequest("invalid assertion")
 		}
 	case softkeyProvided:
+		if input.CryptoSuite == pqSuite && (input.AdminMode != string(store.AdminModePassword) || len(input.SoftkeySignature) != 128) {
+			return badRequest("invalid pq1 password proof")
+		}
 		if input.AdminMode != string(store.AdminModePassword) && input.AdminMode != string(store.AdminModeSoftkey) {
 			return badRequest("invalid compound commit payload")
 		}
@@ -102,6 +108,19 @@ func (intent ManageIntent) Validate() error {
 	if !isBase64URL(intent.Nonce) || len(intent.Nonce) < 22 {
 		return badRequest("invalid intent")
 	}
+	if intent.CryptoSuite != "" {
+		if intent.CryptoSuite != pqSuite || !canonicalBytes(intent.Nonce, 24) ||
+			intent.Version > pq1MaxInteger || intent.Timestamp > pq1MaxInteger {
+			return badRequest("invalid pq1 intent")
+		}
+		if intent.Op == "delete" && (intent.ReceiverPubFpr != "" || intent.PayloadKind != "" ||
+			intent.CipherBundle != nil || intent.FileRef != nil || len(intent.ExpireAt) > 0) {
+			return badRequest("unexpected delete payload")
+		}
+		if intent.Op == "update" && (intent.PayloadKind == "" || intent.Version == pq1MaxInteger) {
+			return badRequest("invalid pq1 update")
+		}
+	}
 
 	switch intent.Op {
 	case "update":
@@ -117,14 +136,14 @@ func (intent ManageIntent) Validate() error {
 		if (intent.CipherBundle == nil) == (intent.FileRef == nil) {
 			return badRequest("invalid intent")
 		}
-		if intent.CipherBundle != nil && !intent.CipherBundle.Valid() {
+		if intent.CipherBundle != nil && (intent.CipherBundle.CryptoSuite != intent.CryptoSuite || !intent.CipherBundle.Valid()) {
 			return badRequest("invalid intent")
 		}
 		if intent.PayloadKind == "file" && intent.FileRef == nil {
 			return badRequest("invalid intent")
 		}
 		if intent.FileRef != nil {
-			if intent.FileRef.CryptoSuite != "" {
+			if intent.FileRef.CryptoSuite != intent.CryptoSuite {
 				return badRequest("invalid intent")
 			}
 			if err := validateMultipartFileRef(*intent.FileRef); err != nil {
@@ -158,30 +177,32 @@ func (intent ManageIntent) ComputeHash() (string, error) {
 }
 
 func (intent ManageIntent) CanonicalValue() map[string]any {
-	switch intent.Op {
-	case "update":
-		expireAt, _ := intent.ParseExpireAt()
-		payload := map[string]any{
-			"op":             intent.Op,
-			"uuid":           intent.UUID,
-			"version":        intent.Version,
-			"timestamp":      intent.Timestamp,
-			"nonce":          intent.Nonce,
-			"receiverPubFpr": intent.ReceiverPubFpr,
-			"expireAt":       nullableInt64ToAny(expireAt),
-		}
+	payload := map[string]any{
+		"op":        intent.Op,
+		"uuid":      intent.UUID,
+		"version":   intent.Version,
+		"timestamp": intent.Timestamp,
+		"nonce":     intent.Nonce,
+	}
+	if intent.CryptoSuite == pqSuite {
+		payload["cryptoSuite"] = pqSuite
+	}
+	if intent.Op == "update" {
+		payload["receiverPubFpr"] = intent.ReceiverPubFpr
+		payload["expireAt"] = nullableInt64ToAny(mustParseExpireAt(intent))
 		if intent.PayloadKind != "" {
 			payload["payloadKind"] = intent.PayloadKind
 		}
 		if intent.CipherBundle != nil {
-			payload["cipherBundle"] = map[string]any{
+			bundle := map[string]any{
 				"ciphertext":     intent.CipherBundle.Ciphertext,
 				"iv":             intent.CipherBundle.IV,
 				"aad":            intent.CipherBundle.AAD,
-				"encContentKey":  intent.CipherBundle.EncContentKey,
 				"ciphertextHash": intent.CipherBundle.CiphertextHash,
 				"padBlock":       intent.CipherBundle.PadBlock,
 			}
+			addCanonicalMaterial(bundle, intent.CryptoSuite, intent.CipherBundle.EncContentKey, intent.CipherBundle.KEMCiphertext, intent.CipherBundle.KDFSalt)
+			payload["cipherBundle"] = bundle
 		}
 		if intent.FileRef != nil {
 			chunks := make([]map[string]any, len(intent.FileRef.Chunks))
@@ -193,26 +214,29 @@ func (intent ManageIntent) CanonicalValue() map[string]any {
 					"ciphertextHash":  c.CiphertextHash,
 				}
 			}
-			payload["fileRef"] = map[string]any{
+			file := map[string]any{
 				"storageBackend":       string(intent.FileRef.StorageBackend),
 				"chunkSizeBytes":       intent.FileRef.ChunkSizeBytes,
 				"chunkCount":           intent.FileRef.ChunkCount,
 				"totalPlaintextBytes":  intent.FileRef.TotalPlaintextBytes,
 				"totalCiphertextBytes": intent.FileRef.TotalCiphertextBytes,
 				"baseIv":               intent.FileRef.BaseIV,
-				"encContentKey":        intent.FileRef.EncContentKey,
 				"chunks":               chunks,
 			}
+			addCanonicalMaterial(file, intent.CryptoSuite, intent.FileRef.EncContentKey, intent.FileRef.KEMCiphertext, intent.FileRef.KDFSalt)
+			payload["fileRef"] = file
 		}
-		return payload
-	default:
-		return map[string]any{
-			"op":        intent.Op,
-			"uuid":      intent.UUID,
-			"version":   intent.Version,
-			"timestamp": intent.Timestamp,
-			"nonce":     intent.Nonce,
-		}
+	}
+	return payload
+}
+
+func addCanonicalMaterial(body map[string]any, suite, encContentKey, kemCiphertext, kdfSalt string) {
+	if suite == pqSuite {
+		body["cryptoSuite"] = suite
+		body["kemCiphertext"] = kemCiphertext
+		body["kdfSalt"] = kdfSalt
+	} else {
+		body["encContentKey"] = encContentKey
 	}
 }
 
@@ -224,14 +248,18 @@ func (intent ManageIntent) ParseExpireAt() (*int64, error) {
 	if err := json.Unmarshal(intent.ExpireAt, &value); err != nil {
 		return nil, err
 	}
-	if value < 0 {
+	if value < 0 || (intent.CryptoSuite == pqSuite && value > pq1MaxInteger) {
 		return nil, errors.New("invalid expireAt")
 	}
 	return &value, nil
 }
 
 func (bundle CipherBundle) Valid() bool {
-	return isBase64URL(bundle.Ciphertext) &&
+	if bundle.CryptoSuite == pqSuite {
+		return bundle.validPQ1()
+	}
+	return bundle.CryptoSuite == "" && bundle.KEMCiphertext == "" && bundle.KDFSalt == "" &&
+		isBase64URL(bundle.Ciphertext) &&
 		isBase64URL(bundle.IV) &&
 		isBase64URL(bundle.AAD) &&
 		isBase64URL(bundle.EncContentKey) &&
@@ -314,7 +342,15 @@ func validateCipherBundle(
 		return cipherBundleInvalid("cipherBundle.ciphertextHash does not match ciphertext")
 	}
 
-	expectedAAD := encodeBase64URL([]byte(fmt.Sprintf("%s||%d||%s", intent.UUID, intent.Version, receiverPubFpr)))
+	var expectedAAD string
+	if intent.CryptoSuite == pqSuite {
+		expectedAAD, err = pq1TextAAD(bundle, intent, receiverPubFpr)
+		if err != nil {
+			return cipherBundleInvalid("invalid pq1 material")
+		}
+	} else {
+		expectedAAD = encodeBase64URL([]byte(fmt.Sprintf("%s||%d||%s", intent.UUID, intent.Version, receiverPubFpr)))
+	}
 	if !constantTimeEqualString(expectedAAD, bundle.AAD) {
 		return cipherBundleInvalid("cipherBundle.aad does not match the expected binding")
 	}
@@ -341,6 +377,9 @@ func buildStoredUpdateDeliveryProofJSON(adminMode store.AdminMode, input Compoun
 	}
 	if input.Intent.PayloadKind != "" {
 		meta["payloadKind"] = input.Intent.PayloadKind
+	}
+	if input.CryptoSuite == pqSuite {
+		meta["cryptoSuite"] = input.CryptoSuite
 	}
 
 	var payload map[string]any
@@ -379,6 +418,13 @@ func buildDecryptFetchDeliveryAuthJSON(channel *store.Channel) (json.RawMessage,
 	adminMode, _ := proof["adminMode"].(string)
 	meta, _ := proof["meta"].(map[string]any)
 	detachedProof, _ := proof["proof"].(map[string]any)
+	if channel.CryptoSuite == pqSuite {
+		if err := validatePQ1DeliveryProof(channel, adminMode, meta, detachedProof); err != nil {
+			return nil, err
+		}
+	} else if _, hasSuite := meta["cryptoSuite"]; hasSuite {
+		return nil, errors.New("unexpected suite on legacy delivery proof")
+	}
 
 	if adminMode == "webauthn" {
 		credential, err := decodeStoredWebAuthnCredential(channel.AdminCredential)

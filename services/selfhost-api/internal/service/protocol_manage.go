@@ -61,6 +61,7 @@ type LockCommitOutput struct {
 }
 
 type CompoundBeginInput struct {
+	CryptoSuite      string `json:"cryptoSuite,omitempty"`
 	UUID             string `json:"uuid"`
 	RateLimitSubject string `json:"-"`
 }
@@ -77,6 +78,8 @@ type PublicKeyCredentialDescriptorJSON struct {
 }
 
 type CompoundBeginOutput struct {
+	CryptoSuite        string                              `json:"cryptoSuite,omitempty"`
+	ReceiverPubRaw     string                              `json:"receiverPubRaw,omitempty"`
 	OK                 bool                                `json:"ok"`
 	Challenge          CompoundChallenge                   `json:"challenge"`
 	AllowCredentials   []PublicKeyCredentialDescriptorJSON `json:"allowCredentials,omitempty"`
@@ -112,15 +115,19 @@ type RSAPublicKeyJWK struct {
 }
 
 type CipherBundle struct {
+	CryptoSuite    string `json:"cryptoSuite,omitempty"`
 	Ciphertext     string `json:"ciphertext"`
 	IV             string `json:"iv"`
 	AAD            string `json:"aad"`
-	EncContentKey  string `json:"encContentKey"`
+	EncContentKey  string `json:"encContentKey,omitempty"`
+	KEMCiphertext  string `json:"kemCiphertext,omitempty"`
+	KDFSalt        string `json:"kdfSalt,omitempty"`
 	CiphertextHash string `json:"ciphertextHash"`
 	PadBlock       int64  `json:"padBlock"`
 }
 
 type ManageIntent struct {
+	CryptoSuite    string                      `json:"cryptoSuite,omitempty"`
 	Op             string                      `json:"op"`
 	UUID           string                      `json:"uuid"`
 	Version        int64                       `json:"version"`
@@ -134,6 +141,7 @@ type ManageIntent struct {
 }
 
 type CompoundCommitInput struct {
+	CryptoSuite      string         `json:"cryptoSuite,omitempty"`
 	AdminMode        string         `json:"adminMode,omitempty"`
 	UUID             string         `json:"uuid"`
 	Assertion        *AssertionJSON `json:"assertion,omitempty"`
@@ -145,11 +153,14 @@ type CompoundCommitInput struct {
 }
 
 type CompoundCommitOutput struct {
+	CryptoSuite        string              `json:"cryptoSuite,omitempty"`
 	OK                 bool                `json:"ok"`
 	CommitCookieSignal *CommitCookieSignal `json:"-"`
 }
 
 type DecryptFetchOutput struct {
+	CryptoSuite    string                      `json:"cryptoSuite,omitempty"`
+	ExpiresAt      time.Time                   `json:"-"`
 	OK             bool                        `json:"ok"`
 	CipherBundle   *CipherBundle               `json:"cipherBundle,omitempty"`
 	FileRef        *filestore.MultipartFileRef `json:"fileRef,omitempty"`
@@ -408,7 +419,7 @@ func (s *ProtocolService) CompoundBegin(ctx context.Context, input CompoundBegin
 		if err != nil {
 			return err
 		}
-		if err := requireSuite(channel, ""); err != nil {
+		if err := requireSuite(channel, input.CryptoSuite); err != nil {
 			return err
 		}
 
@@ -468,7 +479,8 @@ func (s *ProtocolService) CompoundBegin(ctx context.Context, input CompoundBegin
 
 		adminMode := resolveChannelAdminMode(channel)
 		output = CompoundBeginOutput{
-			OK: true,
+			CryptoSuite: suiteForWire(channel),
+			OK:          true,
 			Challenge: CompoundChallenge{
 				ID:        *activeChallenge.ChallengeID,
 				Seed:      *activeChallenge.ChallengeSeed,
@@ -494,7 +506,14 @@ func (s *ProtocolService) CompoundBegin(ctx context.Context, input CompoundBegin
 		if channel.ReceiverPubFpr != nil {
 			output.ReceiverPubFpr = *channel.ReceiverPubFpr
 		}
-		if len(channel.ReceiverPubJWK) > 0 {
+		if channel.CryptoSuite == pqSuite {
+			if channel.State != store.ChannelStateWaiting {
+				if channel.ReceiverPubRaw == nil || channel.ReceiverPubFpr == nil {
+					return fmt.Errorf("missing pq1 receiver identity")
+				}
+				output.ReceiverPubRaw = *channel.ReceiverPubRaw
+			}
+		} else if len(channel.ReceiverPubJWK) > 0 {
 			var receiverPubJWK RSAPublicKeyJWK
 			if err := json.Unmarshal(channel.ReceiverPubJWK, &receiverPubJWK); err != nil {
 				return err
@@ -534,27 +553,15 @@ func (s *ProtocolService) CompoundCommit(ctx context.Context, input CompoundComm
 	}
 
 	now := s.now().UTC()
-	intentHash, err := input.Intent.ComputeHash()
-	if err != nil {
-		return CompoundCommitOutput{}, badRequest("invalid intent")
-	}
-	if !constantTimeEqualString(intentHash, input.IntentHash) {
-		return CompoundCommitOutput{}, intentHashMismatch("intent hash does not match")
-	}
-	if absInt64(input.Intent.Timestamp-now.UnixMilli()) > timestampSkewMS {
-		return CompoundCommitOutput{}, timestampOutOfRange(
-			fmt.Sprintf("timestamp skew exceeds %dms", timestampSkewMS),
-		)
-	}
 
 	var publishedState RealtimeStateOutput
 	var closedReason *realtime.CloseReason
-	err = s.db.WithChannelTx(ctx, input.UUID, func(ctx context.Context, tx *store.ChannelTx) error {
+	err := s.db.WithChannelTx(ctx, input.UUID, func(ctx context.Context, tx *store.ChannelTx) error {
 		channel, err := tx.LoadActiveChannel(ctx, now)
 		if err != nil {
 			return err
 		}
-		if err := requireSuite(channel, ""); err != nil {
+		if err := requireSuite(channel, input.CryptoSuite); err != nil {
 			return err
 		}
 
@@ -565,6 +572,16 @@ func (s *ProtocolService) CompoundCommit(ctx context.Context, input CompoundComm
 			return versionMismatch(
 				fmt.Sprintf("expected version %d, got %d", channel.Version, input.Intent.Version),
 			)
+		}
+		if absInt64(input.Intent.Timestamp-now.UnixMilli()) > timestampSkewMS {
+			return timestampOutOfRange(fmt.Sprintf("timestamp skew exceeds %dms", timestampSkewMS))
+		}
+		intentHash, err := input.Intent.ComputeHash()
+		if err != nil {
+			return badRequest("invalid intent")
+		}
+		if !constantTimeEqualString(intentHash, input.IntentHash) {
+			return intentHashMismatch("intent hash does not match")
 		}
 
 		challenge, err := tx.GetChallenge(ctx, store.ChallengeKindCompound)
@@ -585,7 +602,7 @@ func (s *ProtocolService) CompoundCommit(ctx context.Context, input CompoundComm
 		}
 
 		adminMode := resolveChannelAdminMode(channel)
-		expectedChallengeBytes, err := computeExpectedCompoundChallengeBytes(channel.UUID, input.IntentHash, challenge, input.Intent.Op)
+		expectedChallengeBytes, err := input.challengeBytes(challenge)
 		if err != nil {
 			return err
 		}
@@ -640,38 +657,25 @@ func (s *ProtocolService) CompoundCommit(ctx context.Context, input CompoundComm
 			if err != nil {
 				return err
 			}
-
-			if input.Intent.Op == "delete" {
-				if _, err := tx.SaveChannel(ctx, *channel); err != nil {
-					return err
-				}
-				_, err := tx.FinalizeTerminalState(ctx, store.TerminalReasonDeleted, now)
-				if err == nil {
-					reason := realtime.CloseReasonDeleted
-					closedReason = &reason
-				}
-				return err
-			}
-
-			state, err := s.validateAndApplyDelivery(ctx, tx, channel, input, now)
+		} else {
+			softkeyCredential, err := decodeStoredSoftkeyCredential(channel.AdminCredential)
 			if err != nil {
 				return err
 			}
-			publishedState = state
-			return nil
+			if input.AdminMode != string(store.AdminModePassword) && input.AdminMode != string(store.AdminModeSoftkey) {
+				return assertionInvalid("password commit payload required for password/softkey channel")
+			}
+			if err := verifySoftkeySignature(softkeyCredential.SoftkeyPubJWK, expectedChallengeBytes, input.SoftkeySignature); err != nil {
+				return assertionInvalid(err.Error())
+			}
 		}
 
-		softkeyCredential, err := decodeStoredSoftkeyCredential(channel.AdminCredential)
-		if err != nil {
-			return err
+		// Register inside the transaction so a rejected delivery cannot consume a nonce.
+		if input.Intent.Op == "update" || input.CryptoSuite == pqSuite {
+			if err := tx.RegisterNonce(ctx, input.Intent.Nonce, now, now.Add(time.Duration(nonceTTLMS)*time.Millisecond)); err != nil {
+				return err
+			}
 		}
-		if input.AdminMode != string(store.AdminModePassword) && input.AdminMode != string(store.AdminModeSoftkey) {
-			return assertionInvalid("password commit payload required for password/softkey channel")
-		}
-		if err := verifySoftkeySignature(softkeyCredential.SoftkeyPubJWK, expectedChallengeBytes, input.SoftkeySignature); err != nil {
-			return assertionInvalid(err.Error())
-		}
-
 		if input.Intent.Op == "delete" {
 			_, err := tx.FinalizeTerminalState(ctx, store.TerminalReasonDeleted, now)
 			if err == nil {
@@ -699,7 +703,8 @@ func (s *ProtocolService) CompoundCommit(ctx context.Context, input CompoundComm
 	}
 
 	return CompoundCommitOutput{
-		OK: true,
+		CryptoSuite: input.CryptoSuite,
+		OK:          true,
 		CommitCookieSignal: &CommitCookieSignal{
 			Action: "clear",
 			Kind:   CommitCookieKindCompound,
@@ -718,6 +723,9 @@ func (s *ProtocolService) applyDelivery(
 	expiresAt := channel.CreatedAt.Add(time.Duration(channel.TTLMS) * time.Millisecond)
 	if expireAt != nil {
 		expiresAt = unixMilliToTime(*expireAt)
+	}
+	if !expiresAt.After(now) {
+		return timestampOutOfRange("effective expiry must be in the future")
 	}
 	previousFileRef := bytes.Clone(channel.FileRef)
 
@@ -758,14 +766,6 @@ func (s *ProtocolService) applyDelivery(
 	if _, err := tx.MarkChallengeConsumed(ctx, store.ChallengeKindCompound, now); err != nil {
 		return err
 	}
-	if err := tx.RegisterNonce(
-		ctx,
-		input.Intent.Nonce,
-		now,
-		now.Add(time.Duration(nonceTTLMS)*time.Millisecond),
-	); err != nil {
-		return err
-	}
 
 	return nil
 }
@@ -786,6 +786,16 @@ func (s *ProtocolService) deleteSupersededMultipartUpload(
 	var previousFileRef filestore.MultipartFileRef
 	if err := json.Unmarshal(previousFileRefJSON, &previousFileRef); err != nil {
 		return fmt.Errorf("decode superseded multipart fileRef: %w", err)
+	}
+	// PostgreSQL JSONB can reorder keys. A completed pq1 upload has immutable chunk keys.
+	if previousFileRef.CryptoSuite == pqSuite && len(previousFileRef.Chunks) != 0 && len(nextFileRefJSON) != 0 {
+		var next filestore.MultipartFileRef
+		if err := json.Unmarshal(nextFileRefJSON, &next); err != nil {
+			return err
+		}
+		if len(next.Chunks) > 0 && previousFileRef.Chunks[0].StorageKey == next.Chunks[0].StorageKey {
+			return nil
+		}
 	}
 	if err := tx.DeleteMultipartUpload(ctx, previousFileRef); err != nil {
 		return fmt.Errorf("delete superseded multipart upload: %w", err)
@@ -824,6 +834,11 @@ func (s *ProtocolService) validateAndApplyDelivery(
 		if err := validateMultipartFileRef(*input.Intent.FileRef); err != nil {
 			return RealtimeStateOutput{}, err
 		}
+		if input.CryptoSuite == pqSuite {
+			if s.completedFileVerifier == nil || s.completedFileVerifier.VerifyCompletedFile(ctx, channel.UUID, *input.Intent.FileRef) != nil {
+				return RealtimeStateOutput{}, cipherBundleInvalid("unverified multipart upload")
+			}
+		}
 	}
 	if err := s.applyDelivery(ctx, tx, channel, input, now, expireAt); err != nil {
 		return RealtimeStateOutput{}, err
@@ -847,46 +862,62 @@ func (s *ProtocolService) DecryptFetch(ctx context.Context, uuid string) (Decryp
 		if err != nil {
 			return err
 		}
-		if channel.State != store.ChannelStateDelivered || (len(channel.CipherBundle) == 0 && len(channel.FileRef) == 0) || channel.DeliveredAt == nil || channel.ReceiverPubFpr == nil {
-			return channelNotDelivered("ciphertext is not available yet")
-		}
-
-		output = DecryptFetchOutput{
-			OK:             true,
-			ReceiverPubFpr: *channel.ReceiverPubFpr,
-			CipherVersion:  channel.Version - 1,
-			DeliveredAt:    channel.DeliveredAt.UTC().UnixMilli(),
-		}
-
-		if len(channel.FileRef) > 0 {
-			var fileRef filestore.MultipartFileRef
-			if err := json.Unmarshal(channel.FileRef, &fileRef); err != nil {
-				return err
-			}
-			output.FileRef = &fileRef
-		} else {
-			var cipherBundle CipherBundle
-			if err := json.Unmarshal(channel.CipherBundle, &cipherBundle); err != nil {
-				return err
-			}
-			output.CipherBundle = &cipherBundle
-		}
-
-		if len(channel.UpdateDeliveryProof) == 0 {
-			return nil
-		}
-
-		deliveryAuth, err := buildDecryptFetchDeliveryAuthJSON(channel)
-		if err != nil {
-			return err
-		}
-		output.DeliveryAuth = deliveryAuth
-		return nil
+		output, err = buildDecryptFetchOutput(channel)
+		return err
 	})
 	if err != nil {
 		return DecryptFetchOutput{}, mapProtocolError(err)
 	}
 
+	return output, nil
+}
+
+func buildDecryptFetchOutput(channel *store.Channel) (DecryptFetchOutput, error) {
+	suite := suiteForWire(channel)
+	if err := requireSuite(channel, suite); err != nil {
+		return DecryptFetchOutput{}, err
+	}
+	if channel.State != store.ChannelStateDelivered || (len(channel.CipherBundle) == 0) == (len(channel.FileRef) == 0) ||
+		channel.DeliveredAt == nil || channel.ReceiverPubFpr == nil {
+		return DecryptFetchOutput{}, channelNotDelivered("ciphertext is not available yet")
+	}
+	output := DecryptFetchOutput{
+		CryptoSuite:    suite,
+		ExpiresAt:      channel.ExpiresAt,
+		OK:             true,
+		ReceiverPubFpr: *channel.ReceiverPubFpr,
+		CipherVersion:  channel.Version - 1,
+		DeliveredAt:    channel.DeliveredAt.UTC().UnixMilli(),
+	}
+	if len(channel.FileRef) > 0 {
+		var fileRef filestore.MultipartFileRef
+		if err := json.Unmarshal(channel.FileRef, &fileRef); err != nil {
+			return DecryptFetchOutput{}, err
+		}
+		if fileRef.CryptoSuite != suite || (suite == "" && (fileRef.KEMCiphertext != "" || fileRef.KDFSalt != "")) ||
+			(suite == pqSuite && validateMultipartFileRef(fileRef) != nil) {
+			return DecryptFetchOutput{}, fmt.Errorf("invalid stored file reference")
+		}
+		output.FileRef = &fileRef
+	} else {
+		var cipherBundle CipherBundle
+		if err := json.Unmarshal(channel.CipherBundle, &cipherBundle); err != nil {
+			return DecryptFetchOutput{}, err
+		}
+		if cipherBundle.CryptoSuite != suite || (suite == "" && (cipherBundle.KEMCiphertext != "" || cipherBundle.KDFSalt != "")) ||
+			(suite == pqSuite && !cipherBundle.Valid()) {
+			return DecryptFetchOutput{}, fmt.Errorf("invalid stored cipher bundle")
+		}
+		output.CipherBundle = &cipherBundle
+	}
+	if len(channel.UpdateDeliveryProof) == 0 && suite == "" {
+		return output, nil
+	}
+	deliveryAuth, err := buildDecryptFetchDeliveryAuthJSON(channel)
+	if err != nil {
+		return DecryptFetchOutput{}, err
+	}
+	output.DeliveryAuth = deliveryAuth
 	return output, nil
 }
 

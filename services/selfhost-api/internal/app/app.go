@@ -50,6 +50,7 @@ func New(ctx context.Context, cfg config.Config, logger *slog.Logger) (*Runtime,
 	verifier := webauthn.NewVerifier()
 
 	var fileStore httpapi.FileStore
+	var completedFileVerifier service.CompletedFileVerifier
 	var multipartStore store.MultipartChunkStore
 	if cfg.File.StorageBackend == "s3" {
 		s3Store, err := filestore.NewS3(ctx, filestore.Config{
@@ -65,6 +66,7 @@ func New(ctx context.Context, cfg config.Config, logger *slog.Logger) (*Runtime,
 			return nil, fmt.Errorf("init file storage: %w", err)
 		}
 		fileStore = s3Store
+		completedFileVerifier = s3Store
 		multipartStore = s3Store
 	}
 	if fileStore != nil {
@@ -74,12 +76,13 @@ func New(ctx context.Context, cfg config.Config, logger *slog.Logger) (*Runtime,
 	protocolService := service.NewProtocolService(
 		db,
 		service.ProtocolConfig{
-			Crypto:            cfg.Crypto,
-			RPID:              cfg.RP.ID,
-			RPOrigin:          cfg.RP.Origin,
-			CommitTokenSecret: cfg.CommitTokenSecret,
-			Verifier:          verifier,
-			Publisher:         realtimeHub,
+			CompletedFileVerifier: completedFileVerifier,
+			Crypto:                cfg.Crypto,
+			RPID:                  cfg.RP.ID,
+			RPOrigin:              cfg.RP.Origin,
+			CommitTokenSecret:     cfg.CommitTokenSecret,
+			Verifier:              verifier,
+			Publisher:             realtimeHub,
 			File: service.FilePolicy{
 				MaxFileBytes:            cfg.File.MaxBytes,
 				MultipartThresholdBytes: cfg.File.MultipartThresholdBytes,
