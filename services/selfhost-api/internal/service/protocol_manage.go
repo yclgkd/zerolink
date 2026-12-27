@@ -23,11 +23,13 @@ const (
 )
 
 type LockBeginInput struct {
+	CryptoSuite      string `json:"cryptoSuite,omitempty"`
 	UUID             string `json:"uuid"`
 	RateLimitSubject string `json:"-"`
 }
 
 type LockBeginOutput struct {
+	CryptoSuite        string              `json:"cryptoSuite,omitempty"`
 	OK                 bool                `json:"ok"`
 	LockChallenge      LockChallenge       `json:"lockChallenge"`
 	CommitCookieSignal *CommitCookieSignal `json:"-"`
@@ -40,6 +42,8 @@ type LockChallenge struct {
 }
 
 type LockCommitInput struct {
+	CryptoSuite      string          `json:"cryptoSuite,omitempty"`
+	ReceiverPubRaw   string          `json:"receiverPubRaw,omitempty"`
 	UUID             string          `json:"uuid"`
 	LockChallengeID  string          `json:"lockChallengeId"`
 	LockProof        string          `json:"lockProof"`
@@ -51,6 +55,7 @@ type LockCommitInput struct {
 }
 
 type LockCommitOutput struct {
+	CryptoSuite        string              `json:"cryptoSuite,omitempty"`
 	OK                 bool                `json:"ok"`
 	CommitCookieSignal *CommitCookieSignal `json:"-"`
 }
@@ -170,7 +175,7 @@ func (s *ProtocolService) LockBegin(ctx context.Context, input LockBeginInput) (
 		if err != nil {
 			return err
 		}
-		if err := requireSuite(channel, ""); err != nil {
+		if err := requireSuite(channel, input.CryptoSuite); err != nil {
 			return err
 		}
 		if channel.State != store.ChannelStateWaiting {
@@ -200,7 +205,8 @@ func (s *ProtocolService) LockBegin(ctx context.Context, input LockBeginInput) (
 				return err
 			}
 			output = LockBeginOutput{
-				OK: true,
+				CryptoSuite: input.CryptoSuite,
+				OK:          true,
 				LockChallenge: LockChallenge{
 					ID:        *activeChallenge.ChallengeID,
 					Challenge: *activeChallenge.ChallengeValue,
@@ -273,7 +279,8 @@ func (s *ProtocolService) LockBegin(ctx context.Context, input LockBeginInput) (
 		}
 
 		output = LockBeginOutput{
-			OK: true,
+			CryptoSuite: input.CryptoSuite,
+			OK:          true,
 			LockChallenge: LockChallenge{
 				ID:        challengeID,
 				Challenge: challengeValue,
@@ -305,7 +312,7 @@ func (s *ProtocolService) LockCommit(ctx context.Context, input LockCommitInput)
 		if err != nil {
 			return err
 		}
-		if err := requireSuite(channel, ""); err != nil {
+		if err := requireSuite(channel, input.CryptoSuite); err != nil {
 			return err
 		}
 		if channel.State != store.ChannelStateWaiting {
@@ -353,29 +360,11 @@ func (s *ProtocolService) LockCommit(ctx context.Context, input LockCommitInput)
 			return err
 		}
 
-		expectedProof, err := computeLockProof(input.UUID, input.LockChallengeID, *challenge.ChallengeValue, *channel.LockKey)
-		if err != nil {
+		if err := input.bindReceiver(channel, *challenge.ChallengeValue); err != nil {
 			return err
 		}
-		if !constantTimeEqualString(expectedProof, input.LockProof) {
-			return lockForbidden("lock proof mismatch")
-		}
-
-		computedFpr, err := computeReceiverFingerprint(input.ReceiverPubJWK)
-		if err != nil {
-			return lockForbidden("invalid receiver public key JWK")
-		}
-		if !constantTimeEqualString(computedFpr, input.ReceiverPubFpr) {
-			return lockForbidden("receiverPubFpr does not match SHA256(SPKI(receiverPubJwk))")
-		}
-
 		channel.State = store.ChannelStateLocked
-		receiverPubJWK, err := json.Marshal(input.ReceiverPubJWK)
-		if err != nil {
-			return badRequest("invalid receiverPubJwk")
-		}
 		lockedAt := unixMilliToTime(input.LockedAt)
-		channel.ReceiverPubJWK = receiverPubJWK
 		channel.ReceiverPubFpr = stringPtr(input.ReceiverPubFpr)
 		channel.LockedAt = &lockedAt
 		if _, err := tx.SaveChannel(ctx, *channel); err != nil {
@@ -394,7 +383,8 @@ func (s *ProtocolService) LockCommit(ctx context.Context, input LockCommitInput)
 
 	s.publishRealtimeState(ctx, publishedState)
 	return LockCommitOutput{
-		OK: true,
+		CryptoSuite: input.CryptoSuite,
+		OK:          true,
 		CommitCookieSignal: &CommitCookieSignal{
 			Action: "clear",
 			Kind:   CommitCookieKindLock,
