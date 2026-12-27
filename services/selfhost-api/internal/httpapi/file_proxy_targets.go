@@ -6,6 +6,8 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"net/url"
+	"strconv"
 	"sync"
 	"time"
 
@@ -32,6 +34,7 @@ type proxyUploadTarget struct {
 }
 
 type uploadSession struct {
+	cryptoSuite          string
 	channelUUID          string
 	chunkCount           int
 	totalCiphertextBytes int64
@@ -41,6 +44,7 @@ type uploadSession struct {
 }
 
 type uploadSessionToken struct {
+	CryptoSuite          string `json:"cryptoSuite,omitempty"`
 	V                    string `json:"v"`
 	ChannelUUID          string `json:"channelUuid"`
 	ChunkCount           int    `json:"chunkCount"`
@@ -60,6 +64,7 @@ type proxyUploadTargetToken struct {
 }
 
 type proxyDownloadTarget struct {
+	cryptoSuite    string
 	channelUUID    string
 	cipherVersion  int64
 	index          int
@@ -70,6 +75,7 @@ type proxyDownloadTarget struct {
 }
 
 type proxyDownloadTargetToken struct {
+	CryptoSuite    string `json:"cryptoSuite,omitempty"`
 	V              string `json:"v"`
 	ChannelUUID    string `json:"channelUuid"`
 	CipherVersion  int64  `json:"cipherVersion"`
@@ -95,69 +101,62 @@ func newProxyTargetAuthorizer(secret string) *proxyTargetAuthorizer {
 	}
 }
 
-func (a *proxyTargetAuthorizer) IssueUploadSession(
-	channelUUID string,
-	chunkCount int,
-	totalCiphertextBytes int64,
-	ttl time.Duration,
-) (string, error) {
+// Keep one absolute deadline across the entire batch, including slow signing.
+func earlierDeadline(a, b time.Time) time.Time {
+	if a.Before(b) {
+		return a
+	}
+	return b
+}
+
+func (a *proxyTargetAuthorizer) IssueUploadSession(input filestore.FileUploadInitiateRequest, deadline time.Time) (string, error) {
+	if err := input.Validate(); err != nil {
+		return "", err
+	}
 	nonce, err := filestore.NewUploadID()
 	if err != nil {
 		return "", err
 	}
-
-	session := uploadSession{
-		channelUUID:          channelUUID,
-		chunkCount:           chunkCount,
-		totalCiphertextBytes: totalCiphertextBytes,
-		issuedAt:             a.now().UTC(),
-		expiresAt:            a.expiresAt(ttl, proxyUploadTargetTTL),
-		nonce:                nonce,
+	now := a.now().UTC()
+	expiresAt := earlierDeadline(now.Add(proxyUploadTargetTTL), deadline).Truncate(time.Millisecond)
+	if !expiresAt.After(now) {
+		return "", errors.New("upload session expired")
 	}
-	return a.signUploadSession(session)
+	return a.signUploadSession(uploadSession{
+		cryptoSuite:          input.CryptoSuite,
+		channelUUID:          input.ChannelUUID,
+		chunkCount:           input.ChunkCount,
+		totalCiphertextBytes: input.TotalCiphertextBytes,
+		issuedAt:             now,
+		expiresAt:            expiresAt,
+		nonce:                nonce,
+	})
 }
 
 func (a *proxyTargetAuthorizer) IssueUploadTarget(uploadID string, index int, ttl time.Duration) (string, error) {
-	if a.isUploadRevoked(uploadID) {
-		return "", errors.New("upload session revoked")
-	}
-
-	session, ok := a.parseUploadSession(uploadID)
-	if !ok {
+	session, ok := a.UploadSession(uploadID)
+	if !ok || index < 0 || index >= session.chunkCount || ttl <= 0 {
 		return "", errors.New("upload session invalid")
 	}
-
-	expiresAt := a.expiresAt(ttl, proxyUploadTargetTTL)
-	if expiresAt.After(session.expiresAt) {
-		expiresAt = session.expiresAt
+	now := a.now().UTC()
+	expiresAt := earlierDeadline(now.Add(min(ttl, proxyUploadTargetTTL)), session.expiresAt).Truncate(time.Millisecond)
+	if !expiresAt.After(now) {
+		return "", errors.New("upload target expired")
 	}
-
-	target := proxyUploadTarget{
+	return a.signUploadTarget(proxyUploadTarget{
 		uploadID:    uploadID,
 		channelUUID: session.channelUUID,
 		index:       index,
-		issuedAt:    a.now().UTC(),
+		issuedAt:    now,
 		expiresAt:   expiresAt,
-	}
-	return a.signUploadTarget(target)
+	})
 }
 
-func (a *proxyTargetAuthorizer) IssueDownloadTarget(
-	channelUUID string,
-	cipherVersion int64,
-	index int,
-	storageKey string,
-	ciphertextHash string,
-	ttl time.Duration,
-) (string, error) {
-	target := proxyDownloadTarget{
-		channelUUID:    channelUUID,
-		cipherVersion:  cipherVersion,
-		index:          index,
-		storageKey:     storageKey,
-		ciphertextHash: ciphertextHash,
-		issuedAt:       a.now().UTC(),
-		expiresAt:      a.expiresAt(ttl, proxyDownloadTargetTTL),
+func (a *proxyTargetAuthorizer) IssueDownloadTarget(target proxyDownloadTarget) (string, error) {
+	target.issuedAt = a.now().UTC()
+	target.expiresAt = earlierDeadline(target.issuedAt.Add(proxyDownloadTargetTTL), target.expiresAt).Truncate(time.Millisecond)
+	if !target.expiresAt.After(target.issuedAt) {
+		return "", errors.New("download target expired")
 	}
 	return a.signDownloadTarget(target)
 }
@@ -167,14 +166,6 @@ func (a *proxyTargetAuthorizer) UploadSession(uploadID string) (uploadSession, b
 		return uploadSession{}, false
 	}
 
-	session, ok := a.parseUploadSession(uploadID)
-	if !ok || !session.expiresAt.After(a.now()) {
-		return uploadSession{}, false
-	}
-	return session, true
-}
-
-func (a *proxyTargetAuthorizer) UploadSessionForCompletion(uploadID string) (uploadSession, bool) {
 	session, ok := a.parseUploadSession(uploadID)
 	if !ok || !session.expiresAt.After(a.now()) {
 		return uploadSession{}, false
@@ -231,16 +222,33 @@ func (a *proxyTargetAuthorizer) isUploadRevoked(uploadID string) bool {
 	return true
 }
 
-func (a *proxyTargetAuthorizer) expiresAt(ttl time.Duration, fallback time.Duration) time.Time {
-	if ttl <= 0 {
-		ttl = fallback
+// S3 signs whole seconds using its own clock. Never return a URL based on
+// the requested TTL alone, since signing may have stalled or crossed a second.
+func validPresignedDeadline(raw string, now, deadline time.Time) bool {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return false
 	}
-	return a.now().Add(ttl).UTC()
+	q, err := url.ParseQuery(u.RawQuery)
+	if err != nil || len(q["X-Amz-Date"]) != 1 || len(q["X-Amz-Expires"]) != 1 {
+		return false
+	}
+	start, err := time.Parse("20060102T150405Z", q.Get("X-Amz-Date"))
+	if err != nil || start.After(now) {
+		return false
+	}
+	seconds, err := strconv.ParseUint(q.Get("X-Amz-Expires"), 10, 32)
+	if err != nil || seconds == 0 {
+		return false
+	}
+	end := start.Add(time.Duration(seconds) * time.Second)
+	return end.After(now) && !end.After(deadline)
 }
 
 func (a *proxyTargetAuthorizer) signUploadSession(session uploadSession) (string, error) {
 	tokenPayload := uploadSessionToken{
 		V:                    uploadSessionTokenV1,
+		CryptoSuite:          session.cryptoSuite,
 		ChannelUUID:          session.channelUUID,
 		ChunkCount:           session.chunkCount,
 		TotalCiphertextBytes: session.totalCiphertextBytes,
@@ -266,6 +274,7 @@ func (a *proxyTargetAuthorizer) signUploadTarget(target proxyUploadTarget) (stri
 func (a *proxyTargetAuthorizer) signDownloadTarget(target proxyDownloadTarget) (string, error) {
 	tokenPayload := proxyDownloadTargetToken{
 		V:              downloadTargetTokenV1,
+		CryptoSuite:    target.cryptoSuite,
 		ChannelUUID:    target.channelUUID,
 		CipherVersion:  target.cipherVersion,
 		Index:          target.index,
@@ -283,6 +292,7 @@ func (a *proxyTargetAuthorizer) parseUploadSession(uploadID string) (uploadSessi
 		return uploadSession{}, false
 	}
 	if token.V != uploadSessionTokenV1 ||
+		(token.CryptoSuite != "" && token.CryptoSuite != filestore.CryptoSuitePQ1) ||
 		!isChannelUUIDToken(token.ChannelUUID) ||
 		token.ChunkCount <= 0 ||
 		token.TotalCiphertextBytes <= 0 ||
@@ -292,6 +302,7 @@ func (a *proxyTargetAuthorizer) parseUploadSession(uploadID string) (uploadSessi
 	}
 
 	return uploadSession{
+		cryptoSuite:          token.CryptoSuite,
 		channelUUID:          token.ChannelUUID,
 		chunkCount:           token.ChunkCount,
 		totalCiphertextBytes: token.TotalCiphertextBytes,
@@ -336,6 +347,7 @@ func (a *proxyTargetAuthorizer) parseDownloadTarget(token string) (proxyDownload
 		return proxyDownloadTarget{}, false
 	}
 	if payload.V != downloadTargetTokenV1 ||
+		(payload.CryptoSuite != "" && payload.CryptoSuite != filestore.CryptoSuitePQ1) ||
 		!isChannelUUIDToken(payload.ChannelUUID) ||
 		payload.CipherVersion < 0 ||
 		payload.Index < 0 ||
@@ -346,6 +358,7 @@ func (a *proxyTargetAuthorizer) parseDownloadTarget(token string) (proxyDownload
 	}
 
 	return proxyDownloadTarget{
+		cryptoSuite:    payload.CryptoSuite,
 		channelUUID:    payload.ChannelUUID,
 		cipherVersion:  payload.CipherVersion,
 		index:          payload.Index,
@@ -383,7 +396,7 @@ func (a *proxyTargetAuthorizer) parseToken(domain string, token string, payload 
 	}
 
 	tokenBytes, err := base64.RawURLEncoding.DecodeString(token)
-	if err != nil {
+	if err != nil || base64.RawURLEncoding.EncodeToString(tokenBytes) != token {
 		return false
 	}
 

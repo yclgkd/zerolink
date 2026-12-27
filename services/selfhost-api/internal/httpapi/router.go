@@ -1,7 +1,6 @@
 package httpapi
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -11,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -220,8 +220,8 @@ func NewRouter(deps Dependencies) http.Handler {
 	}))
 	mux.HandleFunc("/api/file_policy", methodOnly(http.MethodGet, logger, filePolicyHandler(deps.FilePolicy, logger)))
 	mux.HandleFunc("/api/file/initiate", methodOnly(http.MethodPost, logger, fileInitiateHandler(deps.Services.Protocol, deps.FileStore, deps.FilePolicy, proxyTargets, deps.TrustedProxyCIDRs, fileInitiateRateLimiter, logger, maxCompoundCommitBodyBytes)))
-	mux.HandleFunc("/api/file/complete", methodOnly(http.MethodPost, logger, fileCompleteHandler(deps.FileStore, deps.FilePolicy, proxyTargets, logger, maxCompoundCommitBodyBytes)))
-	mux.HandleFunc("/api/file/chunk/{token}", methodOnly(http.MethodPut, logger, fileChunkProxyHandler(deps.FileStore, deps.FilePolicy, proxyTargets, logger)))
+	mux.HandleFunc("/api/file/complete", methodOnly(http.MethodPost, logger, fileCompleteHandler(deps.Services.Protocol, deps.FileStore, deps.FilePolicy, proxyTargets, logger, maxCompoundCommitBodyBytes)))
+	mux.HandleFunc("/api/file/chunk/{token}", methodOnly(http.MethodPut, logger, fileChunkProxyHandler(deps.Services.Protocol, deps.FileStore, deps.FilePolicy, proxyTargets, logger)))
 	mux.HandleFunc("/api/file/fetch/{uuid}", methodOnly(http.MethodGet, logger, fileFetchHandler(deps.Services.Protocol, deps.FileStore, proxyTargets, logger)))
 	mux.HandleFunc("/api/file/download/{token}", methodOnly(http.MethodGet, logger, fileDownloadProxyHandler(deps.Services.Protocol, deps.FileStore, proxyTargets, logger)))
 
@@ -387,6 +387,34 @@ func resolveExpectedChunkCiphertextBytes(
 	return lastChunkPlaintextBytes + aesGCMTagBytes, true
 }
 
+func (a *proxyTargetAuthorizer) uploadDeadline(ctx context.Context, protocolService service.Protocol, uuid, suite string) (time.Time, error) {
+	if protocolService == nil {
+		return time.Time{}, &service.ProtocolError{Status: http.StatusNotImplemented, Code: "NOT_IMPLEMENTED", Message: "protocol service is not configured"}
+	}
+	state, err := protocolService.PublicStatus(ctx, uuid)
+	if err != nil {
+		return time.Time{}, err
+	}
+	if !state.ExpiresAt.After(a.now()) || (state.State != "waiting" && state.State != "locked" && state.State != "delivered") {
+		return time.Time{}, &service.ProtocolError{Status: http.StatusNotFound, Code: "NOT_FOUND", Message: "channel not found"}
+	}
+	if state.CryptoSuite != suite {
+		return time.Time{}, &service.ProtocolError{Status: http.StatusConflict, Code: "CRYPTO_SUITE_MISMATCH", Message: "upload suite mismatch"}
+	}
+	return state.ExpiresAt, nil
+}
+
+func (a *proxyTargetAuthorizer) currentFile(ctx context.Context, protocolService service.Protocol, uuid string) (service.DecryptFetchOutput, error) {
+	output, err := protocolService.DecryptFetch(ctx, uuid)
+	if err != nil {
+		return service.DecryptFetchOutput{}, err
+	}
+	if !output.ExpiresAt.After(a.now()) || output.FileRef == nil || output.FileRef.CryptoSuite != output.CryptoSuite || output.FileRef.Validate() != nil {
+		return service.DecryptFetchOutput{}, &service.ProtocolError{Status: http.StatusNotFound, Code: "NOT_FOUND", Message: "file payload is not available"}
+	}
+	return output, nil
+}
+
 func fileInitiateHandler(
 	protocolService service.Protocol,
 	fileStore FileStore,
@@ -411,10 +439,6 @@ func fileInitiateHandler(
 		if !decodeJSONBody(w, r, &input, logger, maxProtocolBodyBytes) {
 			return
 		}
-		if input.CryptoSuite != "" {
-			writeError(logger, w, http.StatusConflict, "CRYPTO_SUITE_MISMATCH", "upload suite mismatch")
-			return
-		}
 		if err := input.Validate(); err != nil {
 			writeError(logger, w, http.StatusBadRequest, "BAD_REQUEST", err.Error())
 			return
@@ -431,10 +455,8 @@ func fileInitiateHandler(
 			writeError(logger, w, http.StatusBadRequest, "BAD_REQUEST", "totalCiphertextBytes exceeds deployment file policy")
 			return
 		}
-		if state, err := protocolService.PublicStatus(r.Context(), input.ChannelUUID); err == nil && state.CryptoSuite != input.CryptoSuite {
-			writeError(logger, w, http.StatusConflict, "CRYPTO_SUITE_MISMATCH", "upload suite mismatch")
-			return
-		} else if err != nil {
+		expiresAt, err := proxyTargets.uploadDeadline(r.Context(), protocolService, input.ChannelUUID, input.CryptoSuite)
+		if err != nil {
 			writeProtocolError(logger, w, err)
 			return
 		}
@@ -445,27 +467,51 @@ func fileInitiateHandler(
 			return
 		}
 		totalPlaintextBytes, ok := resolveMultipartPlaintextBytes(input.TotalCiphertextBytes, input.ChunkCount)
-		if !ok {
+		if !ok || filePolicy.ChunkSizeBytes <= 0 || 1+(totalPlaintextBytes-1)/filePolicy.ChunkSizeBytes != int64(input.ChunkCount) {
 			writeError(logger, w, http.StatusBadRequest, "BAD_REQUEST", "totalCiphertextBytes does not match multipart boundaries")
 			return
 		}
 
-		uploadID, err := proxyTargets.IssueUploadSession(
-			input.ChannelUUID,
-			input.ChunkCount,
-			input.TotalCiphertextBytes,
-			proxyUploadTargetTTL,
-		)
+		uploadID, err := proxyTargets.IssueUploadSession(input, expiresAt)
 		if err != nil {
+			if !expiresAt.Truncate(time.Millisecond).After(proxyTargets.now()) {
+				writeError(logger, w, http.StatusNotFound, "NOT_FOUND", "upload session expired")
+				return
+			}
 			writeError(logger, w, http.StatusInternalServerError, "INTERNAL_ERROR", "failed to generate upload id")
 			return
 		}
-		if err := fileStore.Initiate(r.Context(), uploadID, input.ChunkCount); err != nil {
+		session, ok := proxyTargets.UploadSession(uploadID)
+		if !ok {
+			writeError(logger, w, http.StatusNotFound, "NOT_FOUND", "upload session expired")
+			return
+		}
+		ctx, cancel := context.WithDeadline(r.Context(), session.expiresAt)
+		defer cancel()
+		err = fileStore.Initiate(ctx, uploadID, input.ChunkCount)
+
+		// A shortened deadline invalidates the entire batch, including the
+		// session already signed before initiating storage.
+		stillActive := func() bool {
+			current, err := proxyTargets.uploadDeadline(r.Context(), protocolService, input.ChannelUUID, input.CryptoSuite)
+			if err != nil {
+				writeProtocolError(logger, w, err)
+				return false
+			}
+			if session.expiresAt.After(current) || !session.expiresAt.After(proxyTargets.now()) {
+				writeError(logger, w, http.StatusNotFound, "NOT_FOUND", "upload session expired")
+				return false
+			}
+			return true
+		}
+		if !stillActive() {
+			return
+		}
+		if err != nil {
 			proxyTargets.RevokeUpload(uploadID)
 			writeError(logger, w, http.StatusBadRequest, "BAD_REQUEST", err.Error())
 			return
 		}
-
 		chunks := make([]filestore.FileUploadChunkTarget, 0, input.ChunkCount)
 		usePresigned := fileStore.UsePresignedURLs()
 		for index := 0; index < input.ChunkCount; index++ {
@@ -482,20 +528,31 @@ func fileInitiateHandler(
 
 			var uploadURL string
 			if usePresigned {
+				ttl := session.expiresAt.Sub(proxyTargets.now()).Truncate(time.Second)
+				if ttl < time.Second {
+					writeError(logger, w, http.StatusNotFound, "NOT_FOUND", "upload session expired")
+					return
+				}
 				uploadURL, err = fileStore.PresignedUpload(
-					r.Context(),
+					ctx,
 					uploadID,
 					index,
 					expectedCiphertextBytes,
-					proxyUploadTargetTTL,
+					ttl,
 				)
-				if err != nil {
-					writeError(logger, w, http.StatusBadRequest, "BAD_REQUEST", err.Error())
+				if err != nil || !validPresignedDeadline(uploadURL, proxyTargets.now(), session.expiresAt) {
+					if !stillActive() {
+						return
+					}
+					writeError(logger, w, http.StatusBadRequest, "BAD_REQUEST", "invalid presigned upload target")
 					return
 				}
 			} else {
 				token, err := proxyTargets.IssueUploadTarget(uploadID, index, proxyUploadTargetTTL)
 				if err != nil {
+					if !stillActive() {
+						return
+					}
 					writeError(logger, w, http.StatusInternalServerError, "INTERNAL_ERROR", "failed to issue upload target")
 					return
 				}
@@ -504,15 +561,20 @@ func fileInitiateHandler(
 			chunks = append(chunks, filestore.FileUploadChunkTarget{Index: index, UploadURL: uploadURL})
 		}
 
+		if !stillActive() {
+			return
+		}
 		writeJSON(logger, w, http.StatusOK, filestore.FileUploadInitiateResponse{
-			OK:       true,
-			UploadID: uploadID,
-			Chunks:   chunks,
+			CryptoSuite: input.CryptoSuite,
+			OK:          true,
+			UploadID:    uploadID,
+			Chunks:      chunks,
 		})
 	}
 }
 
 func fileCompleteHandler(
+	protocolService service.Protocol,
 	fileStore FileStore,
 	filePolicy FilePolicy,
 	proxyTargets *proxyTargetAuthorizer,
@@ -529,17 +591,36 @@ func fileCompleteHandler(
 		if !decodeJSONBody(w, r, &input, logger, maxProtocolBodyBytes) {
 			return
 		}
-		if input.CryptoSuite != "" {
-			writeError(logger, w, http.StatusConflict, "CRYPTO_SUITE_MISMATCH", "upload suite mismatch")
-			return
-		}
 		if err := input.Validate(); err != nil {
 			writeError(logger, w, http.StatusBadRequest, "BAD_REQUEST", err.Error())
 			return
 		}
-		session, ok := proxyTargets.UploadSessionForCompletion(input.UploadID)
+		// A completed session may retry finalization, but its signature,
+		// original expiry and channel binding must still be valid.
+		session, ok := proxyTargets.parseUploadSession(input.UploadID)
 		if !ok {
-			writeError(logger, w, http.StatusBadRequest, "BAD_REQUEST", "upload session expired or not found")
+			writeError(logger, w, http.StatusBadRequest, "BAD_REQUEST", "upload session not found")
+			return
+		}
+		expiresAt, err := proxyTargets.uploadDeadline(r.Context(), protocolService, session.channelUUID, session.cryptoSuite)
+		if err != nil {
+			writeProtocolError(logger, w, err)
+			return
+		}
+		if !session.expiresAt.After(proxyTargets.now()) {
+			writeError(logger, w, http.StatusBadRequest, "BAD_REQUEST", "upload session expired")
+			return
+		}
+		if input.CryptoSuite != session.cryptoSuite {
+			writeError(logger, w, http.StatusConflict, "CRYPTO_SUITE_MISMATCH", "upload suite mismatch")
+			return
+		}
+		if input.CryptoSuite == filestore.CryptoSuitePQ1 && input.ChannelUUID != session.channelUUID {
+			writeError(logger, w, http.StatusBadRequest, "BAD_REQUEST", "channelUuid does not match upload session")
+			return
+		}
+		if !filePolicy.MultipartSupported {
+			writeError(logger, w, http.StatusBadRequest, "BAD_REQUEST", "multipart file delivery is disabled")
 			return
 		}
 		if input.ChunkSizeBytes != filePolicy.ChunkSizeBytes {
@@ -583,7 +664,18 @@ func fileCompleteHandler(
 			}
 		}
 
-		fileRef, err := fileStore.CompleteUpload(r.Context(), input)
+		deadline := earlierDeadline(session.expiresAt, expiresAt)
+		ctx, cancel := context.WithDeadline(r.Context(), deadline)
+		defer cancel()
+		fileRef, err := fileStore.CompleteUpload(ctx, input)
+		if _, checkErr := proxyTargets.uploadDeadline(r.Context(), protocolService, session.channelUUID, session.cryptoSuite); checkErr != nil {
+			writeProtocolError(logger, w, checkErr)
+			return
+		}
+		if !deadline.After(proxyTargets.now()) {
+			writeError(logger, w, http.StatusNotFound, "NOT_FOUND", "upload session expired")
+			return
+		}
 		if err != nil {
 			if errors.Is(err, filestore.ErrUploadInProgress) {
 				writeError(logger, w, http.StatusConflict, "UPLOAD_IN_PROGRESS", "upload finalization in progress")
@@ -593,10 +685,14 @@ func fileCompleteHandler(
 			return
 		}
 		proxyTargets.RevokeUpload(input.UploadID)
-
+		if fileRef.CryptoSuite != session.cryptoSuite {
+			writeError(logger, w, http.StatusConflict, "CRYPTO_SUITE_MISMATCH", "file suite mismatch")
+			return
+		}
 		writeJSON(logger, w, http.StatusOK, filestore.FileUploadCompleteResponse{
-			OK:      true,
-			FileRef: fileRef,
+			CryptoSuite: session.cryptoSuite,
+			OK:          true,
+			FileRef:     fileRef,
 		})
 	}
 }
@@ -617,37 +713,62 @@ func fileFetchHandler(
 			return
 		}
 
-		output, err := protocolService.DecryptFetch(r.Context(), r.PathValue("uuid"))
+		uuid := r.PathValue("uuid")
+		output, err := proxyTargets.currentFile(r.Context(), protocolService, uuid)
 		if err != nil {
 			writeProtocolError(logger, w, err)
 			return
 		}
-		if output.FileRef == nil {
-			writeError(logger, w, http.StatusNotFound, "NOT_FOUND", "file payload is not available")
-			return
-		}
 
+		deadline := earlierDeadline(output.ExpiresAt, proxyTargets.now().Add(proxyDownloadTargetTTL)).Truncate(time.Millisecond)
+		ctx, cancel := context.WithDeadline(r.Context(), deadline)
+		defer cancel()
+		stillCurrent := func() bool {
+			current, err := proxyTargets.currentFile(r.Context(), protocolService, uuid)
+			if err != nil {
+				writeProtocolError(logger, w, err)
+				return false
+			}
+			if current.CipherVersion != output.CipherVersion || current.CryptoSuite != output.CryptoSuite ||
+				!slices.Equal(current.FileRef.Chunks, output.FileRef.Chunks) ||
+				current.ExpiresAt.Before(deadline) || !deadline.After(proxyTargets.now()) {
+				writeError(logger, w, http.StatusNotFound, "NOT_FOUND", "file payload is no longer available")
+				return false
+			}
+			return true
+		}
 		usePresigned := fileStore.UsePresignedURLs()
 		chunks := make([]filestore.FileDownloadChunkTarget, 0, len(output.FileRef.Chunks))
 		for _, chunk := range output.FileRef.Chunks {
 			var downloadURL string
 			if usePresigned {
-				u, err := fileStore.PresignedDownload(r.Context(), *output.FileRef, chunk.Index, 5*time.Minute)
-				if err != nil {
-					writeError(logger, w, http.StatusBadRequest, "BAD_REQUEST", err.Error())
+				ttl := deadline.Sub(proxyTargets.now()).Truncate(time.Second)
+				if ttl < time.Second {
+					writeError(logger, w, http.StatusNotFound, "NOT_FOUND", "download target expired")
 					return
 				}
-				downloadURL = u
+				downloadURL, err = fileStore.PresignedDownload(ctx, *output.FileRef, chunk.Index, ttl)
+				if err != nil || !validPresignedDeadline(downloadURL, proxyTargets.now(), deadline) {
+					if !stillCurrent() {
+						return
+					}
+					writeError(logger, w, http.StatusBadRequest, "BAD_REQUEST", "invalid presigned download target")
+					return
+				}
 			} else {
-				token, err := proxyTargets.IssueDownloadTarget(
-					r.PathValue("uuid"),
-					output.CipherVersion,
-					chunk.Index,
-					chunk.StorageKey,
-					chunk.CiphertextHash,
-					proxyDownloadTargetTTL,
-				)
+				token, err := proxyTargets.IssueDownloadTarget(proxyDownloadTarget{
+					cryptoSuite:    output.CryptoSuite,
+					channelUUID:    uuid,
+					cipherVersion:  output.CipherVersion,
+					index:          chunk.Index,
+					storageKey:     chunk.StorageKey,
+					ciphertextHash: chunk.CiphertextHash,
+					expiresAt:      deadline,
+				})
 				if err != nil {
+					if !stillCurrent() {
+						return
+					}
 					writeError(logger, w, http.StatusInternalServerError, "INTERNAL_ERROR", "failed to issue download target")
 					return
 				}
@@ -659,14 +780,19 @@ func fileFetchHandler(
 			})
 		}
 
+		if !stillCurrent() {
+			return
+		}
 		writeJSON(logger, w, http.StatusOK, filestore.FileFetchResponse{
-			OK:     true,
-			Chunks: chunks,
+			CryptoSuite: output.CryptoSuite,
+			OK:          true,
+			Chunks:      chunks,
 		})
 	}
 }
 
 func fileChunkProxyHandler(
+	protocolService service.Protocol,
 	fileStore FileStore,
 	filePolicy FilePolicy,
 	proxyTargets *proxyTargetAuthorizer,
@@ -691,9 +817,29 @@ func fileChunkProxyHandler(
 			writeError(logger, w, http.StatusNotFound, "NOT_FOUND", "upload target not found")
 			return
 		}
+		deadline := target.expiresAt
+		stillActive := func() bool {
+			expiresAt, err := proxyTargets.uploadDeadline(r.Context(), protocolService, session.channelUUID, session.cryptoSuite)
+			if err != nil {
+				writeProtocolError(logger, w, err)
+				return false
+			}
+			deadline = earlierDeadline(deadline, expiresAt)
+			if !deadline.After(proxyTargets.now()) || proxyTargets.isUploadRevoked(target.uploadID) {
+				writeError(logger, w, http.StatusNotFound, "NOT_FOUND", "upload target not found")
+				return false
+			}
+			return true
+		}
+		if !stillActive() {
+			return
+		}
 		body := http.MaxBytesReader(w, r.Body, filePolicy.ChunkSizeBytes+aesGCMTagBytes)
 		defer body.Close()
 		payload, err := io.ReadAll(body)
+		if !stillActive() {
+			return
+		}
 		if err != nil {
 			writeError(logger, w, http.StatusBadRequest, "BAD_REQUEST", "chunk exceeds deployment file policy")
 			return
@@ -702,13 +848,26 @@ func fileChunkProxyHandler(
 			writeError(logger, w, http.StatusBadRequest, "BAD_REQUEST", "chunk body is required")
 			return
 		}
+		if session.cryptoSuite == filestore.CryptoSuitePQ1 {
+			plaintext, ok := resolveMultipartPlaintextBytes(session.totalCiphertextBytes, session.chunkCount)
+			expected, valid := resolveExpectedChunkCiphertextBytes(plaintext, filePolicy.ChunkSizeBytes, session.chunkCount, target.index)
+			if !ok || !valid || int64(len(payload)) != expected {
+				writeError(logger, w, http.StatusBadRequest, "BAD_REQUEST", "chunk does not match upload session")
+				return
+			}
+		}
+		ctx, cancel := context.WithDeadline(r.Context(), deadline)
+		defer cancel()
 		etag, err := fileStore.PutChunk(
-			r.Context(),
+			ctx,
 			target.uploadID,
 			target.index,
 			bytes.NewReader(payload),
 			int64(len(payload)),
 		)
+		if !stillActive() {
+			return
+		}
 		if err != nil {
 			if errors.Is(err, filestore.ErrUploadCompleted) {
 				writeError(logger, w, http.StatusNotFound, "NOT_FOUND", "upload target not found")
@@ -718,7 +877,11 @@ func fileChunkProxyHandler(
 			return
 		}
 		w.Header().Set("ETag", etag)
-		writeJSON(logger, w, http.StatusOK, map[string]any{"ok": true, "etag": etag})
+		payloadResponse := map[string]any{"ok": true, "etag": etag}
+		if session.cryptoSuite != "" {
+			payloadResponse["cryptoSuite"] = session.cryptoSuite
+		}
+		writeJSON(logger, w, http.StatusOK, payloadResponse)
 	}
 }
 
@@ -743,35 +906,50 @@ func fileDownloadProxyHandler(
 			return
 		}
 
-		output, err := protocolService.DecryptFetch(r.Context(), target.channelUUID)
-		if err != nil || output.FileRef == nil || output.CipherVersion != target.cipherVersion {
-			writeError(logger, w, http.StatusNotFound, "NOT_FOUND", "download target not found")
-			return
+		deadline := target.expiresAt
+		currentChunk := func() (filestore.MultipartFileRefChunk, bool) {
+			output, err := proxyTargets.currentFile(r.Context(), protocolService, target.channelUUID)
+			deadline = earlierDeadline(deadline, output.ExpiresAt)
+			if err != nil || !deadline.After(proxyTargets.now()) || output.CryptoSuite != target.cryptoSuite ||
+				output.CipherVersion != target.cipherVersion || target.index >= len(output.FileRef.Chunks) {
+				return filestore.MultipartFileRefChunk{}, false
+			}
+			chunk := output.FileRef.Chunks[target.index]
+			return chunk, chunk.StorageKey == target.storageKey && chunk.CiphertextHash == target.ciphertextHash
 		}
-		if target.index >= len(output.FileRef.Chunks) {
-			writeError(logger, w, http.StatusNotFound, "NOT_FOUND", "download target not found")
-			return
-		}
-		chunk := output.FileRef.Chunks[target.index]
-		if chunk.StorageKey != target.storageKey || chunk.CiphertextHash != target.ciphertextHash {
+		chunk, ok := currentChunk()
+		if !ok {
 			writeError(logger, w, http.StatusNotFound, "NOT_FOUND", "download target not found")
 			return
 		}
 
-		rc, err := fileStore.GetChunk(r.Context(), chunk.StorageKey)
-		if err != nil {
-			writeError(logger, w, http.StatusBadGateway, "STORAGE_ERROR", err.Error())
+		// Buffer only this chunk so a slow object read cannot release bytes
+		// after the grant has expired or the delivery has changed.
+		ctx, cancel := context.WithDeadline(r.Context(), deadline)
+		defer cancel()
+		rc, err := fileStore.GetChunk(ctx, chunk.StorageKey)
+		var data []byte
+		if err == nil {
+			defer rc.Close()
+			data, err = io.ReadAll(io.LimitReader(rc, chunk.CiphertextBytes+1))
+		}
+		if current, ok := currentChunk(); !ok || current != chunk {
+			writeError(logger, w, http.StatusNotFound, "NOT_FOUND", "download target not found")
 			return
 		}
-		defer rc.Close()
-		buffered := bufio.NewReader(rc)
-		if _, err := buffered.Peek(1); err != nil {
-			writeError(logger, w, http.StatusBadGateway, "STORAGE_ERROR", err.Error())
+		if err != nil || len(data) == 0 || int64(len(data)) > chunk.CiphertextBytes ||
+			(target.cryptoSuite == filestore.CryptoSuitePQ1 && int64(len(data)) != chunk.CiphertextBytes) {
+			writeError(logger, w, http.StatusBadGateway, "STORAGE_ERROR", "failed to read download chunk")
 			return
 		}
+		if err := http.NewResponseController(w).SetWriteDeadline(deadline); err != nil && !errors.Is(err, http.ErrNotSupported) {
+			writeError(logger, w, http.StatusInternalServerError, "INTERNAL_ERROR", "cannot set response deadline")
+			return
+		}
+		w.Header().Set("Cache-Control", "no-store")
 		w.Header().Set("Content-Type", "application/octet-stream")
-		if _, err := io.Copy(w, buffered); err != nil {
-			logger.Error("stream download chunk", "error", err)
+		if _, err := w.Write(data); err != nil {
+			logger.Error("write download chunk", "error", err)
 		}
 	}
 }
