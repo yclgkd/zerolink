@@ -23,6 +23,7 @@ func newProxyTestRouter(fileStore stubFileStore, protocol stubProtocol) http.Han
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	realtimeHub := realtime.NewHub(logger)
 	return NewRouter(Dependencies{
+		RecordRSAGrant:    func(context.Context, time.Time) error { return nil },
 		Logger:            logger,
 		AllowedOrigin:     "http://localhost:5173",
 		Realtime:          realtimeHub,
