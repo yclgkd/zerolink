@@ -11,7 +11,7 @@ func TestProxyTargetAuthorizerRejectsRevokedUploadTargets(t *testing.T) {
 		return time.Unix(1_700_000_000, 0).UTC()
 	}
 
-	session, err := authorizer.IssueUploadSession("aaaaaaaaaaaaaaaaaaaaa", 1, 4, time.Minute)
+	session, err := authorizer.IssueUploadSession(legacyInitiateRequest(1, 4), authorizer.now().Add(time.Minute))
 	if err != nil {
 		t.Fatalf("IssueUploadSession() error = %v", err)
 	}

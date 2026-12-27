@@ -79,7 +79,7 @@ func TestFileInitiateRouteReturnsRelativeProxyTargetsWhenPresignedDisabled(t *te
 		stubFileStore{usePresignedURLs: func() bool { return false }},
 		stubProtocol{
 			publicStatus: func(_ context.Context, _ string) (service.PublicStatusOutput, error) {
-				return service.PublicStatusOutput{OK: true, State: "locked", AdminMode: "password", SecurityProfile: "quick"}, nil
+				return service.PublicStatusOutput{OK: true, ExpiresAt: time.Now().Add(time.Hour), State: "locked", AdminMode: "password", SecurityProfile: "quick"}, nil
 			},
 		},
 	).ServeHTTP(res, req)
@@ -115,7 +115,7 @@ func TestFileInitiateRouteReturnsPresignedTargetsWhenPresignedEnabled(t *testing
 	newProxyTestRouter(
 		stubFileStore{
 			usePresignedURLs: func() bool { return true },
-			presignedUpload: func(_ context.Context, uploadID string, index int, size int64, _ time.Duration) (string, error) {
+			presignedUpload: func(_ context.Context, uploadID string, index int, size int64, ttl time.Duration) (string, error) {
 				presignedCalls++
 				if index != 0 {
 					t.Fatalf("index = %d, want 0", index)
@@ -123,12 +123,12 @@ func TestFileInitiateRouteReturnsPresignedTargetsWhenPresignedEnabled(t *testing
 				if size != 64 {
 					t.Fatalf("size = %d, want 64", size)
 				}
-				return "https://s3.example/upload/" + uploadID, nil
+				return testPresignedURL("https://s3.example/upload/"+uploadID, ttl), nil
 			},
 		},
 		stubProtocol{
 			publicStatus: func(_ context.Context, _ string) (service.PublicStatusOutput, error) {
-				return service.PublicStatusOutput{OK: true, State: "locked", AdminMode: "password", SecurityProfile: "quick"}, nil
+				return service.PublicStatusOutput{OK: true, ExpiresAt: time.Now().Add(time.Hour), State: "locked", AdminMode: "password", SecurityProfile: "quick"}, nil
 			},
 		},
 	).ServeHTTP(res, req)
@@ -172,7 +172,7 @@ func TestFileChunkProxyRouteRejectsUnissuedTarget(t *testing.T) {
 	}
 }
 
-func TestFileChunkProxyRouteAcceptsIssuedTarget(t *testing.T) {
+func TestFileChunkProxyRouteAcceptsWaitingRSAUpload(t *testing.T) {
 	t.Parallel()
 
 	putCalled := false
@@ -202,7 +202,7 @@ func TestFileChunkProxyRouteAcceptsIssuedTarget(t *testing.T) {
 		},
 		stubProtocol{
 			publicStatus: func(_ context.Context, _ string) (service.PublicStatusOutput, error) {
-				return service.PublicStatusOutput{OK: true, State: "locked", AdminMode: "password", SecurityProfile: "quick"}, nil
+				return service.PublicStatusOutput{OK: true, ExpiresAt: time.Now().Add(time.Hour), State: "waiting", AdminMode: "password", SecurityProfile: "quick"}, nil
 			},
 		},
 	)
@@ -253,7 +253,7 @@ func TestFileChunkProxyRouteAcceptsSignedTargetAcrossRouters(t *testing.T) {
 		stubFileStore{usePresignedURLs: func() bool { return false }},
 		stubProtocol{
 			publicStatus: func(_ context.Context, _ string) (service.PublicStatusOutput, error) {
-				return service.PublicStatusOutput{OK: true, State: "locked", AdminMode: "password", SecurityProfile: "quick"}, nil
+				return service.PublicStatusOutput{OK: true, ExpiresAt: time.Now().Add(time.Hour), State: "locked", AdminMode: "password", SecurityProfile: "quick"}, nil
 			},
 		},
 	)
@@ -283,7 +283,7 @@ func TestFileChunkProxyRouteAcceptsSignedTargetAcrossRouters(t *testing.T) {
 		},
 		stubProtocol{
 			publicStatus: func(_ context.Context, _ string) (service.PublicStatusOutput, error) {
-				return service.PublicStatusOutput{OK: true, State: "locked", AdminMode: "password", SecurityProfile: "quick"}, nil
+				return service.PublicStatusOutput{OK: true, ExpiresAt: time.Now().Add(time.Hour), State: "locked", AdminMode: "password", SecurityProfile: "quick"}, nil
 			},
 		},
 	)
@@ -350,7 +350,7 @@ func TestFileChunkProxyRouteRejectsOversizedChunk(t *testing.T) {
 			realtimeHub,
 			stubProtocol{
 				publicStatus: func(_ context.Context, _ string) (service.PublicStatusOutput, error) {
-					return service.PublicStatusOutput{OK: true, State: "locked", AdminMode: "password", SecurityProfile: "quick"}, nil
+					return service.PublicStatusOutput{OK: true, ExpiresAt: time.Now().Add(time.Hour), State: "locked", AdminMode: "password", SecurityProfile: "quick"}, nil
 				},
 			},
 			logger,
@@ -418,7 +418,7 @@ func TestFileFetchRouteReturnsRelativeProxyDownloadTarget(t *testing.T) {
 		stubProtocol{
 			decryptFetch: func(_ context.Context, _ string) (service.DecryptFetchOutput, error) {
 				fileRef := newProxyFileRef()
-				return service.DecryptFetchOutput{OK: true, FileRef: &fileRef}, nil
+				return service.DecryptFetchOutput{OK: true, ExpiresAt: time.Now().Add(time.Hour), FileRef: &fileRef}, nil
 			},
 		},
 	).ServeHTTP(res, req)
@@ -443,6 +443,16 @@ func TestFileFetchRouteReturnsRelativeProxyDownloadTarget(t *testing.T) {
 	}
 }
 
+type deadlineRecorder struct {
+	*httptest.ResponseRecorder
+	deadline time.Time
+}
+
+func (w *deadlineRecorder) SetWriteDeadline(at time.Time) error {
+	w.deadline = at
+	return nil
+}
+
 func TestFileDownloadProxyRouteRevalidatesIssuedTarget(t *testing.T) {
 	t.Parallel()
 
@@ -459,7 +469,7 @@ func TestFileDownloadProxyRouteRevalidatesIssuedTarget(t *testing.T) {
 		stubProtocol{
 			decryptFetch: func(_ context.Context, _ string) (service.DecryptFetchOutput, error) {
 				fileRef := newProxyFileRef()
-				return service.DecryptFetchOutput{OK: true, FileRef: &fileRef}, nil
+				return service.DecryptFetchOutput{OK: true, ExpiresAt: time.Now().Add(time.Hour), FileRef: &fileRef}, nil
 			},
 		},
 	)
@@ -478,8 +488,11 @@ func TestFileDownloadProxyRouteRevalidatesIssuedTarget(t *testing.T) {
 
 	downloadPath := "/api/" + payload.Chunks[0].DownloadURL
 	firstReq := httptest.NewRequest(http.MethodGet, downloadPath, nil)
-	firstRes := httptest.NewRecorder()
+	firstRes := &deadlineRecorder{ResponseRecorder: httptest.NewRecorder()}
 	router.ServeHTTP(firstRes, firstReq)
+	if firstRes.Header().Get("Cache-Control") != "no-store" || !firstRes.deadline.After(time.Now()) || firstRes.deadline.After(time.Now().Add(proxyDownloadTargetTTL)) {
+		t.Fatalf("missing proxy cache policy or invalid deadline: %v", firstRes.deadline)
+	}
 
 	if firstRes.Code != http.StatusOK {
 		t.Fatalf("first status = %d, want 200: %s", firstRes.Code, firstRes.Body.String())
@@ -505,7 +518,7 @@ func TestFileDownloadProxyRouteAcceptsSignedTargetAcrossRouters(t *testing.T) {
 		stubProtocol{
 			decryptFetch: func(_ context.Context, _ string) (service.DecryptFetchOutput, error) {
 				fileRef := newProxyFileRef()
-				return service.DecryptFetchOutput{OK: true, FileRef: &fileRef}, nil
+				return service.DecryptFetchOutput{OK: true, ExpiresAt: time.Now().Add(time.Hour), FileRef: &fileRef}, nil
 			},
 		},
 	)
@@ -522,7 +535,7 @@ func TestFileDownloadProxyRouteAcceptsSignedTargetAcrossRouters(t *testing.T) {
 		stubProtocol{
 			decryptFetch: func(_ context.Context, _ string) (service.DecryptFetchOutput, error) {
 				fileRef := newProxyFileRef()
-				return service.DecryptFetchOutput{OK: true, FileRef: &fileRef}, nil
+				return service.DecryptFetchOutput{OK: true, ExpiresAt: time.Now().Add(time.Hour), FileRef: &fileRef}, nil
 			},
 		},
 	)
@@ -567,6 +580,7 @@ func TestFileDownloadProxyRouteRejectsSupersededTarget(t *testing.T) {
 		stubProtocol{
 			decryptFetch: func(_ context.Context, _ string) (service.DecryptFetchOutput, error) {
 				return service.DecryptFetchOutput{
+					ExpiresAt:     time.Now().Add(time.Hour),
 					OK:            true,
 					FileRef:       &currentFileRef,
 					CipherVersion: currentCipherVersion,
@@ -638,7 +652,7 @@ func TestFileDownloadProxyRouteRejectsDeletedTarget(t *testing.T) {
 						Message: "channel not found",
 					}
 				}
-				return service.DecryptFetchOutput{OK: true, FileRef: currentFileRef}, nil
+				return service.DecryptFetchOutput{OK: true, ExpiresAt: time.Now().Add(time.Hour), FileRef: currentFileRef}, nil
 			},
 		},
 	)
@@ -670,14 +684,12 @@ func TestFileDownloadProxyRouteRejectsForgedStorageBinding(t *testing.T) {
 	t.Parallel()
 
 	authorizer := newProxyTargetAuthorizer(testUploadTokenSecret)
-	token, err := authorizer.IssueDownloadTarget(
-		"aaaaaaaaaaaaaaaaaaaaa",
-		0,
-		0,
-		"files/forged-upload/0000.bin",
-		strings.Repeat("a", 64),
-		time.Minute,
-	)
+	token, err := authorizer.IssueDownloadTarget(proxyDownloadTarget{
+		channelUUID:    "aaaaaaaaaaaaaaaaaaaaa",
+		storageKey:     "files/forged-upload/0000.bin",
+		ciphertextHash: strings.Repeat("a", 64),
+		expiresAt:      time.Now().Add(time.Minute),
+	})
 	if err != nil {
 		t.Fatalf("issue download target: %v", err)
 	}
@@ -693,7 +705,7 @@ func TestFileDownloadProxyRouteRejectsForgedStorageBinding(t *testing.T) {
 		stubProtocol{
 			decryptFetch: func(_ context.Context, _ string) (service.DecryptFetchOutput, error) {
 				fileRef := newProxyFileRef()
-				return service.DecryptFetchOutput{OK: true, FileRef: &fileRef}, nil
+				return service.DecryptFetchOutput{OK: true, ExpiresAt: time.Now().Add(time.Hour), FileRef: &fileRef}, nil
 			},
 		},
 	)
@@ -736,7 +748,7 @@ func TestFileDownloadProxyRouteReturnsStorageErrorWhenFirstReadFails(t *testing.
 		stubProtocol{
 			decryptFetch: func(_ context.Context, _ string) (service.DecryptFetchOutput, error) {
 				fileRef := newProxyFileRef()
-				return service.DecryptFetchOutput{OK: true, FileRef: &fileRef}, nil
+				return service.DecryptFetchOutput{OK: true, ExpiresAt: time.Now().Add(time.Hour), FileRef: &fileRef}, nil
 			},
 		},
 	)
@@ -774,9 +786,7 @@ func TestFileDownloadProxyRouteReturnsStorageErrorWhenFirstReadFails(t *testing.
 
 func TestRejectPQ1UploadForLegacyChannel(t *testing.T) {
 	router := newProxyTestRouter(stubFileStore{}, stubProtocol{
-		publicStatus: func(context.Context, string) (service.PublicStatusOutput, error) {
-			return service.PublicStatusOutput{OK: true, State: "locked"}, nil
-		},
+		publicStatus: lockedFileChannel,
 	})
 	req := httptest.NewRequest(http.MethodPost, "/api/file/initiate", strings.NewReader(`{"channelUuid":"aaaaaaaaaaaaaaaaaaaaa","cryptoSuite":"MLKEM768-X25519","chunkCount":1,"totalCiphertextBytes":64}`))
 	res := httptest.NewRecorder()

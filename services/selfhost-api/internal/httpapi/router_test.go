@@ -162,7 +162,7 @@ func (s stubFileStore) Initiate(ctx context.Context, uploadID string, chunkCount
 
 func (s stubFileStore) PresignedUpload(ctx context.Context, uploadID string, index int, size int64, ttl time.Duration) (string, error) {
 	if s.presignedUpload == nil {
-		return "https://s3.example/upload", nil
+		return testPresignedURL("https://s3.example/upload", ttl), nil
 	}
 	return s.presignedUpload(ctx, uploadID, index, size, ttl)
 }
@@ -176,7 +176,7 @@ func (s stubFileStore) CompleteUpload(ctx context.Context, req filestore.FileUpl
 
 func (s stubFileStore) PresignedDownload(ctx context.Context, fileRef filestore.MultipartFileRef, index int, ttl time.Duration) (string, error) {
 	if s.presignedDownload == nil {
-		return "https://s3.example/download", nil
+		return testPresignedURL("https://s3.example/download", ttl), nil
 	}
 	return s.presignedDownload(ctx, fileRef, index, ttl)
 }
@@ -828,14 +828,14 @@ func TestFileInitiateRouteAcceptsNanoIDUUIDAndReturnsTargets(t *testing.T) {
 		Realtime:          realtimeHub,
 		UploadTokenSecret: testUploadTokenSecret,
 		FileStore: stubFileStore{
-			presignedUpload: func(_ context.Context, uploadID string, index int, size int64, _ time.Duration) (string, error) {
+			presignedUpload: func(_ context.Context, uploadID string, index int, size int64, ttl time.Duration) (string, error) {
 				if index == 0 && size != 24 {
 					t.Fatalf("chunk 0 size = %d, want 24", size)
 				}
 				if index == 1 && size != 17 {
 					t.Fatalf("chunk 1 size = %d, want 17", size)
 				}
-				return "https://s3.example/upload/" + uploadID + "/" + strconv.Itoa(index), nil
+				return testPresignedURL("https://s3.example/upload/"+uploadID+"/"+strconv.Itoa(index), ttl), nil
 			},
 		},
 		FilePolicy: FilePolicy{
@@ -854,7 +854,7 @@ func TestFileInitiateRouteAcceptsNanoIDUUIDAndReturnsTargets(t *testing.T) {
 					if uuid != "aaaaaaaaaaaaaaaaaaaaa" {
 						t.Fatalf("unexpected uuid %q", uuid)
 					}
-					return service.PublicStatusOutput{OK: true, State: "locked", AdminMode: "password", SecurityProfile: "quick"}, nil
+					return service.PublicStatusOutput{OK: true, ExpiresAt: time.Now().Add(time.Hour), State: "locked", AdminMode: "password", SecurityProfile: "quick"}, nil
 				},
 			},
 			logger,
@@ -956,7 +956,7 @@ func TestFileInitiateRouteRejectsExcessiveTotalCiphertextBytes(t *testing.T) {
 			realtimeHub,
 			stubProtocol{
 				publicStatus: func(_ context.Context, _ string) (service.PublicStatusOutput, error) {
-					return service.PublicStatusOutput{OK: true, State: "locked", AdminMode: "password", SecurityProfile: "quick"}, nil
+					return service.PublicStatusOutput{OK: true, ExpiresAt: time.Now().Add(time.Hour), State: "locked", AdminMode: "password", SecurityProfile: "quick"}, nil
 				},
 			},
 			logger,
@@ -1002,7 +1002,7 @@ func TestFileInitiateRouteRateLimitsPerCallerAndChannel(t *testing.T) {
 					if uuid != channelUUID {
 						t.Fatalf("unexpected uuid %q", uuid)
 					}
-					return service.PublicStatusOutput{OK: true, State: "locked", AdminMode: "password", SecurityProfile: "quick"}, nil
+					return service.PublicStatusOutput{OK: true, ExpiresAt: time.Now().Add(time.Hour), State: "locked", AdminMode: "password", SecurityProfile: "quick"}, nil
 				},
 			},
 			logger,
@@ -1045,8 +1045,9 @@ func TestFileInitiateRouteRateLimitsPerCallerAndChannel(t *testing.T) {
 		t.Fatalf("other caller status = %d, want 200: %s", otherCallerRes.Code, otherCallerRes.Body.String())
 	}
 
-	if publicStatusCalls != fileInitiateRateLimitConfig.maxRequests+2 {
-		t.Fatalf("publicStatusCalls = %d, want %d", publicStatusCalls, fileInitiateRateLimitConfig.maxRequests+2)
+	// Successful batches revalidate after storage initiation and before release.
+	if want := 3*(fileInitiateRateLimitConfig.maxRequests+1) + 1; publicStatusCalls != want {
+		t.Fatalf("publicStatusCalls = %d, want %d", publicStatusCalls, want)
 	}
 }
 
@@ -1113,7 +1114,7 @@ func TestFileCompleteHandlerRejectsExpiredUploadSession(t *testing.T) {
 	proxyTargets := newProxyTargetAuthorizer(testUploadTokenSecret)
 	baseTime := time.Unix(1_730_000_000, 0).UTC()
 	proxyTargets.now = func() time.Time { return baseTime }
-	uploadID, err := proxyTargets.IssueUploadSession("aaaaaaaaaaaaaaaaaaaaa", 1, 24, time.Minute)
+	uploadID, err := proxyTargets.IssueUploadSession(legacyInitiateRequest(1, 24), proxyTargets.now().Add(time.Minute))
 	if err != nil {
 		t.Fatalf("issue upload session: %v", err)
 	}
@@ -1127,6 +1128,7 @@ func TestFileCompleteHandlerRejectsExpiredUploadSession(t *testing.T) {
 	res := httptest.NewRecorder()
 
 	fileCompleteHandler(
+		stubProtocol{publicStatus: lockedFileChannel},
 		stubFileStore{
 			completeUpload: func(context.Context, filestore.FileUploadCompleteRequest) (filestore.MultipartFileRef, error) {
 				t.Fatal("completeUpload should not be called for an expired upload session")
@@ -1157,7 +1159,7 @@ func TestFileCompleteHandlerAcceptsSignedUploadSessionAcrossAuthorizers(t *testi
 	issuer := newProxyTargetAuthorizer(testUploadTokenSecret)
 	baseTime := time.Unix(1_730_000_000, 0).UTC()
 	issuer.now = func() time.Time { return baseTime }
-	uploadID, err := issuer.IssueUploadSession("aaaaaaaaaaaaaaaaaaaaa", 2, 41, time.Minute)
+	uploadID, err := issuer.IssueUploadSession(legacyInitiateRequest(2, 41), issuer.now().Add(time.Minute))
 	if err != nil {
 		t.Fatalf("issue upload session: %v", err)
 	}
@@ -1174,6 +1176,7 @@ func TestFileCompleteHandlerAcceptsSignedUploadSessionAcrossAuthorizers(t *testi
 
 	completeCalled := false
 	fileCompleteHandler(
+		stubProtocol{publicStatus: lockedFileChannel},
 		stubFileStore{
 			completeUpload: func(_ context.Context, input filestore.FileUploadCompleteRequest) (filestore.MultipartFileRef, error) {
 				completeCalled = true
@@ -1208,13 +1211,14 @@ func TestFileCompleteHandlerAllowsRetryAfterUploadRevocation(t *testing.T) {
 
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	proxyTargets := newProxyTargetAuthorizer(testUploadTokenSecret)
-	uploadID, err := proxyTargets.IssueUploadSession("aaaaaaaaaaaaaaaaaaaaa", 1, 24, time.Minute)
+	uploadID, err := proxyTargets.IssueUploadSession(legacyInitiateRequest(1, 24), proxyTargets.now().Add(time.Minute))
 	if err != nil {
 		t.Fatalf("issue upload session: %v", err)
 	}
 	requestBody := `{"uploadId":"` + uploadID + `","baseIv":"YmFzZV9pdg","encContentKey":"ZW5jX2NvbnRlbnRfa2V5","chunkSizeBytes":8,"totalPlaintextBytes":8,"totalCiphertextBytes":24,"chunks":[{"index":0,"etag":"etag-0","ciphertextBytes":24,"ciphertextHash":"` + strings.Repeat("a", 64) + `"}]}`
 	completeCalls := 0
 	handler := fileCompleteHandler(
+		stubProtocol{publicStatus: lockedFileChannel},
 		stubFileStore{
 			completeUpload: func(context.Context, filestore.FileUploadCompleteRequest) (filestore.MultipartFileRef, error) {
 				completeCalls++
@@ -1256,7 +1260,7 @@ func TestFileCompleteHandlerRejectsChunkCountMismatch(t *testing.T) {
 
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	proxyTargets := newProxyTargetAuthorizer(testUploadTokenSecret)
-	uploadID, err := proxyTargets.IssueUploadSession("aaaaaaaaaaaaaaaaaaaaa", 2, 40, time.Minute)
+	uploadID, err := proxyTargets.IssueUploadSession(legacyInitiateRequest(2, 40), proxyTargets.now().Add(time.Minute))
 	if err != nil {
 		t.Fatalf("issue upload session: %v", err)
 	}
@@ -1269,6 +1273,7 @@ func TestFileCompleteHandlerRejectsChunkCountMismatch(t *testing.T) {
 	res := httptest.NewRecorder()
 
 	fileCompleteHandler(
+		stubProtocol{publicStatus: lockedFileChannel},
 		stubFileStore{
 			completeUpload: func(context.Context, filestore.FileUploadCompleteRequest) (filestore.MultipartFileRef, error) {
 				t.Fatal("completeUpload should not be called when chunk count mismatches the upload session")
@@ -1297,7 +1302,7 @@ func TestFileCompleteHandlerRejectsInvalidFinalChunkBoundary(t *testing.T) {
 
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	proxyTargets := newProxyTargetAuthorizer(testUploadTokenSecret)
-	uploadID, err := proxyTargets.IssueUploadSession("aaaaaaaaaaaaaaaaaaaaa", 2, 40, time.Minute)
+	uploadID, err := proxyTargets.IssueUploadSession(legacyInitiateRequest(2, 40), proxyTargets.now().Add(time.Minute))
 	if err != nil {
 		t.Fatalf("issue upload session: %v", err)
 	}
@@ -1310,6 +1315,7 @@ func TestFileCompleteHandlerRejectsInvalidFinalChunkBoundary(t *testing.T) {
 	res := httptest.NewRecorder()
 
 	fileCompleteHandler(
+		stubProtocol{publicStatus: lockedFileChannel},
 		stubFileStore{
 			completeUpload: func(context.Context, filestore.FileUploadCompleteRequest) (filestore.MultipartFileRef, error) {
 				t.Fatal("completeUpload should not be called for invalid multipart boundaries")
