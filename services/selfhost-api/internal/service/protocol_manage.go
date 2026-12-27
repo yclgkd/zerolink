@@ -170,6 +170,9 @@ func (s *ProtocolService) LockBegin(ctx context.Context, input LockBeginInput) (
 		if err != nil {
 			return err
 		}
+		if err := requireSuite(channel, ""); err != nil {
+			return err
+		}
 		if channel.State != store.ChannelStateWaiting {
 			return lockForbidden("lock transition requires waiting state")
 		}
@@ -302,6 +305,9 @@ func (s *ProtocolService) LockCommit(ctx context.Context, input LockCommitInput)
 		if err != nil {
 			return err
 		}
+		if err := requireSuite(channel, ""); err != nil {
+			return err
+		}
 		if channel.State != store.ChannelStateWaiting {
 			return lockForbidden("lock transition requires waiting state")
 		}
@@ -410,6 +416,9 @@ func (s *ProtocolService) CompoundBegin(ctx context.Context, input CompoundBegin
 	err := s.db.WithChannelTx(ctx, input.UUID, func(ctx context.Context, tx *store.ChannelTx) error {
 		channel, err := tx.LoadActiveChannel(ctx, now)
 		if err != nil {
+			return err
+		}
+		if err := requireSuite(channel, ""); err != nil {
 			return err
 		}
 
@@ -553,6 +562,9 @@ func (s *ProtocolService) CompoundCommit(ctx context.Context, input CompoundComm
 	err = s.db.WithChannelTx(ctx, input.UUID, func(ctx context.Context, tx *store.ChannelTx) error {
 		channel, err := tx.LoadActiveChannel(ctx, now)
 		if err != nil {
+			return err
+		}
+		if err := requireSuite(channel, ""); err != nil {
 			return err
 		}
 

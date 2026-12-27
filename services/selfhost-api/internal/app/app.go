@@ -74,6 +74,7 @@ func New(ctx context.Context, cfg config.Config, logger *slog.Logger) (*Runtime,
 	protocolService := service.NewProtocolService(
 		db,
 		service.ProtocolConfig{
+			Crypto:            cfg.Crypto,
 			RPID:              cfg.RP.ID,
 			RPOrigin:          cfg.RP.Origin,
 			CommitTokenSecret: cfg.CommitTokenSecret,
@@ -97,6 +98,7 @@ func New(ctx context.Context, cfg config.Config, logger *slog.Logger) (*Runtime,
 	)
 
 	handler := httpapi.NewRouter(httpapi.Dependencies{
+		Crypto:            cfg.Crypto,
 		Logger:            logger,
 		Services:          services,
 		AllowedOrigin:     cfg.RP.Origin,

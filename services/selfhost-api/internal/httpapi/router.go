@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/yclgkd/ZeroLink/services/selfhost-api/internal/buildinfo"
+	"github.com/yclgkd/ZeroLink/services/selfhost-api/internal/config"
 	"github.com/yclgkd/ZeroLink/services/selfhost-api/internal/protocol"
 	"github.com/yclgkd/ZeroLink/services/selfhost-api/internal/realtime"
 	"github.com/yclgkd/ZeroLink/services/selfhost-api/internal/service"
@@ -23,6 +24,7 @@ import (
 )
 
 type Dependencies struct {
+	Crypto               config.CryptoPolicy
 	Logger               *slog.Logger
 	Services             *service.Container
 	AllowedOrigin        string
@@ -213,6 +215,9 @@ func NewRouter(deps Dependencies) http.Handler {
 
 	mux.HandleFunc("/healthz", methodOnly(http.MethodGet, logger, healthHandler(deps.Services.Health.Live, logger)))
 	mux.HandleFunc("/readyz", methodOnly(http.MethodGet, logger, readyHandler(deps.Services.Health, logger)))
+	mux.HandleFunc("/api/crypto_policy", methodOnly(http.MethodGet, logger, func(w http.ResponseWriter, _ *http.Request) {
+		writeJSON(logger, w, http.StatusOK, map[string]any{"ok": true, "createPolicy": deps.Crypto.Mode(), "serverTime": time.Now().UnixMilli(), "rsaSunsetAt": nil})
+	}))
 	mux.HandleFunc("/api/file_policy", methodOnly(http.MethodGet, logger, filePolicyHandler(deps.FilePolicy, logger)))
 	mux.HandleFunc("/api/file/initiate", methodOnly(http.MethodPost, logger, fileInitiateHandler(deps.Services.Protocol, deps.FileStore, deps.FilePolicy, proxyTargets, deps.TrustedProxyCIDRs, fileInitiateRateLimiter, logger, maxCompoundCommitBodyBytes)))
 	mux.HandleFunc("/api/file/complete", methodOnly(http.MethodPost, logger, fileCompleteHandler(deps.FileStore, deps.FilePolicy, proxyTargets, logger, maxCompoundCommitBodyBytes)))
@@ -305,8 +310,8 @@ func protocolHandler(
 	}
 
 	switch routeName {
-	case "create_begin":
-		return createBeginHandler(protocolService, logger, trustedProxyCIDRs, createBeginRateLimiter, defaultMaxProtocolBodyBytes)
+	case "create_begin", "pq1_create_begin":
+		return createBeginHandler(routeName == "pq1_create_begin", protocolService, logger, trustedProxyCIDRs, createBeginRateLimiter, defaultMaxProtocolBodyBytes)
 	case "create_finish":
 		return createFinishHandler(protocolService, logger, defaultMaxProtocolBodyBytes)
 	case "lock_begin":
@@ -426,7 +431,10 @@ func fileInitiateHandler(
 			writeError(logger, w, http.StatusBadRequest, "BAD_REQUEST", "totalCiphertextBytes exceeds deployment file policy")
 			return
 		}
-		if _, err := protocolService.PublicStatus(r.Context(), input.ChannelUUID); err != nil {
+		if state, err := protocolService.PublicStatus(r.Context(), input.ChannelUUID); err == nil && state.CryptoSuite != input.CryptoSuite {
+			writeError(logger, w, http.StatusConflict, "CRYPTO_SUITE_MISMATCH", "upload suite mismatch")
+			return
+		} else if err != nil {
 			writeProtocolError(logger, w, err)
 			return
 		}
@@ -819,6 +827,7 @@ func writeJSON(logger *slog.Logger, w http.ResponseWriter, status int, payload a
 }
 
 func createBeginHandler(
+	pq1 bool,
 	protocolService service.Protocol,
 	logger *slog.Logger,
 	trustedProxyCIDRs []netip.Prefix,
@@ -841,6 +850,14 @@ func createBeginHandler(
 
 		if input.UUID != r.PathValue("uuid") {
 			writeError(logger, w, http.StatusBadRequest, "BAD_REQUEST", "path/body uuid mismatch")
+			return
+		}
+		if !pq1 && input.CryptoSuite != "" {
+			writeError(logger, w, http.StatusConflict, "CRYPTO_SUITE_MISMATCH", "creation route does not match suite")
+			return
+		}
+		if pq1 && input.CryptoSuite == "" {
+			writeError(logger, w, http.StatusBadRequest, "BAD_REQUEST", "creation route does not match suite")
 			return
 		}
 		output, err := protocolService.CreateBegin(r.Context(), input)
