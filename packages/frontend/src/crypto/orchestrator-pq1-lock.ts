@@ -1,7 +1,6 @@
 import {
   CRYPTO_SUITE,
   canonicalJsonStringify,
-  ErrorResponseSchema,
   LOCK_SECRET_BYTES,
   parseUniqueJson,
   UUIDSchema,
@@ -20,6 +19,7 @@ import {
   pq1LockKey,
   pq1LockProof,
 } from '@zerolink/shared/pq1';
+import { ApiErrorSchema } from '../api/transport';
 import type { CryptoOrchestratorResult, Pq1LockDeps, Pq1LockInput } from './orchestrator-types';
 import { ensurePassphrase, toError } from './orchestrator-utils';
 import { createPq1ReceiverKey, recoverPq1ReceiverKey } from './pq1-keys';
@@ -36,7 +36,7 @@ function isSuiteMismatch(error: unknown) {
 
 async function readErrorCode(response: Response) {
   const data = parseUniqueJson(await response.text(), new Set(), true);
-  return ErrorResponseSchema.strict().parse(data).code;
+  return ApiErrorSchema.parse(data).code;
 }
 
 type OwnershipDeps = {

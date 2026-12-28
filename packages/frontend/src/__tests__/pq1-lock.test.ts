@@ -230,7 +230,7 @@ describe('pq1 receiver lock', () => {
   it('discards only an explicitly rejected attempt while the channel is still waiting', async () => {
     const deps = setup();
     deps.transport.lockCommit.mockResolvedValueOnce(
-      reply({ ok: false, code: 'CHALLENGE_INVALID' }, 401)
+      reply({ ok: false, code: 'CHALLENGE_INVALID', message: 'expired' }, 401)
     );
     deps.transport.publicStatus.mockResolvedValueOnce(reply(waiting));
     expect(await executePq1Lock(deps, input)).toMatchObject({

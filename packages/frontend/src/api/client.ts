@@ -4,13 +4,14 @@ import {
   CompoundBeginResponseSchema,
   CompoundCommitRequestSchema,
   CompoundCommitResponseSchema,
+  CRYPTO_SUITE,
   CreateBeginRequestSchema,
   CreateBeginResponseSchema,
   CreateFinishRequestSchema,
   CreateFinishResponseSchema,
+  type CryptoSuite,
   DecryptFetchResponseSchema,
   DeleteIntentSchema,
-  ErrorResponseSchema,
   FileFetchResponseSchema,
   FilePolicyResponseSchema,
   FileUploadCompleteRequestSchema,
@@ -22,10 +23,13 @@ import {
   LockCommitRequestSchema,
   LockCommitResponseSchema,
   PublicStatusResponseSchema,
+  parseUniqueJson,
   SoftkeyCompoundCommitRequestSchema,
   UUIDSchema,
 } from '@zerolink/shared';
+import { parseChannelJson } from '@zerolink/shared/pq1';
 import { z } from 'zod';
+import { ApiErrorSchema, readBoundedBytes, readBoundedText } from './transport';
 
 /**
  * Standardized error codes returned by the API client.
@@ -141,7 +145,7 @@ export interface ApiClient {
     input: z.input<typeof FileUploadInitiateRequestSchema>
   ) => Promise<ApiResult<z.output<typeof FileUploadInitiateResponseSchema>>>;
   fileUploadChunk: (uploadUrl: string, body: Uint8Array) => Promise<ApiResult<{ etag: string }>>;
-  fileDownloadChunk: (downloadUrl: string) => Promise<ApiResult<Uint8Array>>;
+  fileDownloadChunk: (downloadUrl: string, maxBytes?: number) => Promise<ApiResult<Uint8Array>>;
   fileUploadComplete: (
     input: z.input<typeof FileUploadCompleteRequestSchema>
   ) => Promise<ApiResult<z.output<typeof FileUploadCompleteResponseSchema>>>;
@@ -156,6 +160,7 @@ interface RequestJsonOptions<TInput, TRequest, TResponse> {
   requestSchema: z.ZodType<TRequest>;
   buildPath: (input: TRequest) => string;
   responseSchema: z.ZodType<TResponse>;
+  suite?: CryptoSuite;
 }
 
 function normalizeBasePath(basePath: string): string {
@@ -165,7 +170,7 @@ function normalizeBasePath(basePath: string): string {
   return basePath;
 }
 
-function joinPath(basePath: string, path: string): string {
+export function joinPath(basePath: string, path: string): string {
   const normalizedBase = normalizeBasePath(basePath);
   const normalizedPath = path.startsWith('/') ? path : `/${path}`;
   return `${normalizedBase}${normalizedPath}`;
@@ -193,7 +198,7 @@ function createError(
 
 async function readJson(response: Response): Promise<unknown | null> {
   try {
-    return (await response.json()) as unknown;
+    return parseUniqueJson(await readBoundedText(response), new Set(), true);
   } catch {
     return null;
   }
@@ -202,17 +207,23 @@ async function readJson(response: Response): Promise<unknown | null> {
 /**
  * Generic JSON request executor handling schema validation and standardized error parsing.
  */
-async function executeRequest<TInput, TRequest, TResponse>(
+export async function executeRequest<TInput, TRequest, TResponse>(
   options: RequestJsonOptions<TInput, TRequest, TResponse>,
   basePath: string,
   fetchImpl: typeof fetch
 ): Promise<ApiResult<TResponse>> {
-  const parsedRequest = options.requestSchema.safeParse(options.input);
-  if (!parsedRequest.success) {
+  const suite = options.suite ?? CRYPTO_SUITE.RSA;
+  let requestData: TRequest;
+  try {
+    // Validate in memory first, before JSON conversion can turn NaN into null.
+    requestData = options.requestSchema.parse(options.input);
+    if (suite === CRYPTO_SUITE.RSA && options.method === 'POST') {
+      // Check the original fields, including any stripped by a legacy schema.
+      parseChannelJson(JSON.stringify(options.input), suite, z.unknown());
+    }
+  } catch {
     return { ok: false, error: createError('INVALID_REQUEST', null) };
   }
-
-  const requestData = parsedRequest.data;
   const url = joinPath(basePath, options.buildPath(requestData));
   const requestInit: RequestInit =
     options.method === 'POST'
@@ -225,7 +236,7 @@ async function executeRequest<TInput, TRequest, TResponse>(
 
   let response: Response;
   try {
-    response = await fetchImpl(url, requestInit);
+    response = await fetchImpl(url, { ...requestInit, cache: 'no-store', redirect: 'error' });
   } catch (error) {
     const message = error instanceof Error ? error.message : 'Network request failed';
     return { ok: false, error: createError('NETWORK_ERROR', null, message) };
@@ -233,7 +244,7 @@ async function executeRequest<TInput, TRequest, TResponse>(
 
   if (!response.ok) {
     const errorPayload = await readJson(response);
-    const parsedError = ErrorResponseSchema.safeParse(errorPayload);
+    const parsedError = ApiErrorSchema.safeParse(errorPayload);
     if (parsedError.success) {
       return {
         ok: false,
@@ -243,23 +254,17 @@ async function executeRequest<TInput, TRequest, TResponse>(
     return { ok: false, error: createError('HTTP_ERROR', response.status) };
   }
 
-  const payload = await readJson(response);
-  if (payload === null) {
-    return {
-      ok: false,
-      error: createError('INVALID_RESPONSE', response.status),
-    };
+  try {
+    const raw = await readBoundedText(response, 8 * 1024 * 1024);
+    const data = parseChannelJson(raw, suite, options.responseSchema);
+    return { ok: true, data, status: response.status };
+  } catch (error) {
+    const code =
+      error instanceof Error && error.message === 'CRYPTO_SUITE_MISMATCH'
+        ? 'CRYPTO_SUITE_MISMATCH'
+        : 'INVALID_RESPONSE';
+    return { ok: false, error: createError(code, response.status) };
   }
-
-  const parsedResponse = options.responseSchema.safeParse(payload);
-  if (!parsedResponse.success) {
-    return {
-      ok: false,
-      error: createError('INVALID_RESPONSE', response.status),
-    };
-  }
-
-  return { ok: true, data: parsedResponse.data, status: response.status };
 }
 
 async function executeBinaryUpload(
@@ -272,6 +277,7 @@ async function executeBinaryUpload(
   try {
     response = await fetchImpl(resolveRequestUrl(basePath, uploadUrl), {
       method: 'PUT',
+      redirect: 'error',
       body: body.buffer.slice(body.byteOffset, body.byteOffset + body.byteLength) as ArrayBuffer,
     });
   } catch (error) {
@@ -281,7 +287,7 @@ async function executeBinaryUpload(
 
   if (!response.ok) {
     const errorPayload = await readJson(response);
-    const parsedError = ErrorResponseSchema.safeParse(errorPayload);
+    const parsedError = ApiErrorSchema.safeParse(errorPayload);
     if (parsedError.success) {
       return {
         ok: false,
@@ -313,12 +319,15 @@ async function executeBinaryUpload(
 async function executeBinaryDownload(
   basePath: string,
   fetchImpl: typeof fetch,
-  downloadUrl: string
+  downloadUrl: string,
+  maxBytes?: number
 ): Promise<ApiResult<Uint8Array>> {
   let response: Response;
   try {
     response = await fetchImpl(resolveRequestUrl(basePath, downloadUrl), {
       method: 'GET',
+      redirect: 'error',
+      cache: 'no-store',
     });
   } catch (error) {
     const message = error instanceof Error ? error.message : 'Network request failed';
@@ -327,7 +336,7 @@ async function executeBinaryDownload(
 
   if (!response.ok) {
     const errorPayload = await readJson(response);
-    const parsedError = ErrorResponseSchema.safeParse(errorPayload);
+    const parsedError = ApiErrorSchema.safeParse(errorPayload);
     if (parsedError.success) {
       return {
         ok: false,
@@ -340,7 +349,10 @@ async function executeBinaryDownload(
   try {
     return {
       ok: true,
-      data: new Uint8Array(await response.arrayBuffer()),
+      data:
+        maxBytes === undefined
+          ? new Uint8Array(await response.arrayBuffer())
+          : await readBoundedBytes(response, maxBytes),
       status: response.status,
     };
   } catch {
@@ -499,8 +511,8 @@ function buildPublicApi(basePath: string, fetchImpl: typeof fetch) {
       ),
     fileUploadChunk: (uploadUrl: string, body: Uint8Array) =>
       executeBinaryUpload(basePath, fetchImpl, uploadUrl, body),
-    fileDownloadChunk: (downloadUrl: string) =>
-      executeBinaryDownload(basePath, fetchImpl, downloadUrl),
+    fileDownloadChunk: (downloadUrl: string, maxBytes?: number) =>
+      executeBinaryDownload(basePath, fetchImpl, downloadUrl, maxBytes),
     fileUploadComplete: (input: z.input<typeof FileUploadCompleteRequestSchema>) =>
       executeRequest(
         {
