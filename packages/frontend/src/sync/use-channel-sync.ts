@@ -1,4 +1,5 @@
-import { useEffect, useRef, useState } from 'react';
+import { CRYPTO_SUITE, type CryptoSuite } from '@zerolink/shared';
+import { useLayoutEffect, useRef, useState } from 'react';
 import {
   type ChannelClosedReason,
   type ChannelStateUpdate,
@@ -22,30 +23,38 @@ export interface UseChannelSyncResult {
  */
 export function useChannelSync(
   uuid: string | undefined,
-  options: UseChannelSyncOptions
+  options: UseChannelSyncOptions,
+  cryptoSuite: CryptoSuite = CRYPTO_SUITE.RSA
 ): UseChannelSyncResult {
   const [connectionMode, setConnectionMode] = useState<ConnectionMode>('offline');
-  const syncRef = useRef<ChannelSync | null>(null);
+  const callbacks = useRef(options);
 
-  // Stable refs for callbacks to avoid re-creating ChannelSync on every render
-  const onStateChangeRef = useRef(options.onStateChange);
-  onStateChangeRef.current = options.onStateChange;
-  const onChannelClosedRef = useRef(options.onChannelClosed);
-  onChannelClosedRef.current = options.onChannelClosed;
+  // Switch callbacks at commit, after the old subscription has been detached.
+  useLayoutEffect(() => {
+    callbacks.current = options;
+  }, [options]);
 
-  useEffect(() => {
-    if (!uuid) {
-      setConnectionMode('offline');
-      return;
-    }
+  useLayoutEffect(() => {
+    setConnectionMode('offline');
+    if (!uuid) return;
 
-    const sync = new ChannelSync(uuid, {
-      onStateChange: (update) => onStateChangeRef.current(update),
-      onChannelClosed: (reason) => onChannelClosedRef.current(reason),
-      onConnectionChange: setConnectionMode,
-    });
+    let active = true;
+    const sync = new ChannelSync(
+      uuid,
+      {
+        onStateChange: (update) => {
+          if (active) callbacks.current.onStateChange(update);
+        },
+        onChannelClosed: (reason) => {
+          if (active) callbacks.current.onChannelClosed(reason);
+        },
+        onConnectionChange: (mode) => {
+          if (active) setConnectionMode(mode);
+        },
+      },
+      cryptoSuite
+    );
 
-    syncRef.current = sync;
     sync.connect();
 
     // Visibility change handler
@@ -60,11 +69,11 @@ export function useChannelSync(
     document.addEventListener('visibilitychange', handleVisibility);
 
     return () => {
+      active = false;
       document.removeEventListener('visibilitychange', handleVisibility);
       sync.disconnect();
-      syncRef.current = null;
     };
-  }, [uuid]);
+  }, [uuid, cryptoSuite]);
 
   return { connectionMode };
 }
