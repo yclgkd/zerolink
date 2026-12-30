@@ -1,3 +1,4 @@
+import { CRYPTO_SUITE } from '@zerolink/shared';
 import { apiClient as defaultApiClient } from '../api/client';
 import { useCreateStore, useDecryptStore, useDeliverStore, useLockStore } from '../stores';
 import { executeCreateChannel } from './orchestrator-create';
@@ -5,7 +6,8 @@ import { executeDecryptDelivered } from './orchestrator-decrypt';
 import { executeDeleteChannel } from './orchestrator-delete';
 import { executeDeliverSecret } from './orchestrator-deliver';
 import { executeLockChannel } from './orchestrator-lock';
-import type { ResolvedDeps } from './orchestrator-types';
+import type { CryptoOrchestratorResult, ResolvedDeps } from './orchestrator-types';
+import { toError } from './orchestrator-utils';
 import { createIndexedDbReceiverKeyStorage } from './storage';
 
 // Re-export the full public surface so existing imports from './orchestrator' continue to work.
@@ -26,6 +28,15 @@ export type {
   LockChannelInput,
   LockChannelOutput,
 } from './orchestrator-types';
+
+// Structural typing permits a PQ1 input to be passed to a legacy method.
+// Reject it before destructuring can silently remove the suite.
+function legacy<I extends object, T>(execute: (input: I) => Promise<CryptoOrchestratorResult<T>>) {
+  return (input: I) =>
+    'cryptoSuite' in input && input.cryptoSuite !== CRYPTO_SUITE.RSA
+      ? Promise.resolve(toError('CRYPTO_SUITE_MISMATCH', 'legacy.validate'))
+      : execute(input);
+}
 
 /**
  * Creates and configures the main cryptographic orchestrator instance.
@@ -49,18 +60,18 @@ export function createCryptoOrchestrator(
   let createChannelQueue = Promise.resolve();
 
   return {
-    createChannel: (input) => {
+    createChannel: legacy((input) => {
       const next = createChannelQueue.then(() => executeCreateChannel(resolved, input));
       createChannelQueue = next.then(
         () => undefined,
         () => undefined
       );
       return next;
-    },
-    lockChannel: (input) => executeLockChannel(resolved, input),
-    deliverSecret: (input) => executeDeliverSecret(resolved, input),
-    deleteChannel: (input) => executeDeleteChannel(resolved, input),
-    decryptDelivered: (input) => executeDecryptDelivered(resolved, input),
+    }),
+    lockChannel: legacy((input) => executeLockChannel(resolved, input)),
+    deliverSecret: legacy((input) => executeDeliverSecret(resolved, input)),
+    deleteChannel: legacy((input) => executeDeleteChannel(resolved, input)),
+    decryptDelivered: legacy((input) => executeDecryptDelivered(resolved, input)),
   };
 }
 
