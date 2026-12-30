@@ -1,5 +1,12 @@
-import type { HexString, UUID, WrappedPrivateKey } from '@zerolink/shared';
+import {
+  canonicalJsonStringify,
+  type HexString,
+  type UUID,
+  type WrappedPrivateKey,
+} from '@zerolink/shared';
 import { LegacyLocalKeySchema, type Pq1LocalKey, Pq1LocalKeySchema } from '@zerolink/shared/pq1';
+
+type Pq1Delivery = NonNullable<Pq1LocalKey['lastAcceptedDelivery']>;
 
 export interface Pq1ReceiverKeyStorage {
   checkWritable(): Promise<void>;
@@ -7,6 +14,22 @@ export interface Pq1ReceiverKeyStorage {
   reserve(record: Pq1LocalKey): Promise<void>;
   confirm(record: Pq1LocalKey): Promise<boolean>;
   discardPending(record: Pq1LocalKey): Promise<boolean>;
+  acceptDelivery(expected: Pq1LocalKey, next: Pq1Delivery): Promise<boolean>;
+}
+
+export function canAcceptPq1Delivery(
+  previous: Pq1Delivery | undefined,
+  next: Pick<Pq1Delivery, 'version' | 'deliveryHash'>
+): boolean {
+  return (
+    !previous ||
+    next.version > previous.version ||
+    (next.version === previous.version && next.deliveryHash === previous.deliveryHash)
+  );
+}
+
+function keyIdentity({ lastAcceptedDelivery: _, ...key }: Pq1LocalKey) {
+  return canonicalJsonStringify(key);
 }
 
 export interface LastAcceptedDelivery {
@@ -220,6 +243,29 @@ function createReceiverKeyStores(
         }),
       confirm: (record) => transition(record, 'confirm'),
       discardPending: (record) => transition(record, 'discard'),
+      acceptDelivery: (expected, next) =>
+        transact('readwrite', async (store) => {
+          const candidate = Pq1LocalKeySchema.parse(expected);
+          const delivery = Pq1LocalKeySchema.shape.lastAcceptedDelivery.parse(next);
+          if (candidate.state !== 'confirmed' || !delivery) return false;
+
+          // Another tab can advance the delivery while the file is being decrypted.
+          const value = await read(store, candidate.uuid);
+          if (value === undefined) return false;
+          const current = Pq1LocalKeySchema.parse(value);
+          if (
+            keyIdentity(current) !== keyIdentity(candidate) ||
+            !canAcceptPq1Delivery(current.lastAcceptedDelivery, delivery)
+          )
+            return false;
+          if (current.lastAcceptedDelivery?.version === delivery.version) return true;
+
+          await requestToPromise(
+            store.put({ ...current, lastAcceptedDelivery: delivery }),
+            'accept delivery'
+          );
+          return true;
+        }),
     },
   };
 }
