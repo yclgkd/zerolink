@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import 'fake-indexeddb/auto';
-import { CRYPTO_SUITE, encodeBase64Url } from '@zerolink/shared';
-import { LegacyLocalKeySchema, Pq1LocalKeySchema } from '@zerolink/shared/pq1';
+import { CRYPTO_SUITE, encodeBase64Url, UnixMsSchema } from '@zerolink/shared';
+import { LegacyLocalKeySchema, Pq1DigestSchema, Pq1LocalKeySchema } from '@zerolink/shared/pq1';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import old from '../../../../protocol-fixtures/rsa-v0.8.0.json';
 import { createIndexedDbReceiverKeyStorage, createPq1ReceiverKeyStorage } from '../crypto/storage';
@@ -24,6 +24,12 @@ const pending = Pq1LocalKeySchema.parse({
   },
 });
 const other = Pq1LocalKeySchema.parse({ ...pending, receiverPubFpr: '1'.repeat(64) });
+const confirmed = Pq1LocalKeySchema.parse({ ...pending, state: 'confirmed' });
+const delivery = {
+  version: 1,
+  deliveryHash: Pq1DigestSchema.parse('7'.repeat(64)),
+  acceptedAt: UnixMsSchema.parse(30),
+};
 function open(name: string) {
   const options = { dbName: `pq1-${name}` };
   return {
@@ -81,6 +87,79 @@ describe('transactional pq1 storage', () => {
     expect(await pq1.confirm(pending)).toBe(false);
     expect(await pq1.discardPending(pending)).toBe(false);
     expect(await pq1.load(uuid)).toEqual(other);
+  });
+
+  it('accepts deliveries only for the complete confirmed key snapshot', async () => {
+    const { pq1 } = open('key-identity');
+    expect(await pq1.acceptDelivery(confirmed, delivery)).toBe(false);
+    await pq1.reserve(pending);
+    expect(await pq1.acceptDelivery(confirmed, delivery)).toBe(false);
+    await pq1.confirm(pending);
+    const { wrappedSeed } = confirmed;
+    for (const stale of [
+      pending,
+      { ...confirmed, updatedAt: UnixMsSchema.parse(confirmed.updatedAt + 1) },
+      { ...confirmed, senderAuthFpr: delivery.deliveryHash },
+      { ...confirmed, receiverPubFpr: other.receiverPubFpr },
+      {
+        ...confirmed,
+        wrappedSeed: { ...wrappedSeed, encryptedSeed: encodeBase64Url(new Uint8Array(48).fill(1)) },
+      },
+      {
+        ...confirmed,
+        wrappedSeed: {
+          ...wrappedSeed,
+          kdf: { ...wrappedSeed.kdf, salt: encodeBase64Url(new Uint8Array(16).fill(1)) },
+        },
+      },
+    ]) {
+      expect(await pq1.acceptDelivery(stale, delivery)).toBe(false);
+    }
+    expect(await pq1.load(uuid)).toEqual(confirmed);
+  });
+
+  it('serializes concurrent tabs and rejects a stale or conflicting update at commit time', async () => {
+    const first = open('deliver-race').pq1;
+    const second = open('deliver-race').pq1;
+    await first.reserve(pending);
+    await first.confirm(pending);
+    const snapshot = await second.load(uuid);
+    if (!snapshot) throw new Error('Expected confirmed key');
+    const conflict = { ...delivery, deliveryHash: other.receiverPubFpr };
+    const accepted = await Promise.all([
+      first.acceptDelivery(confirmed, delivery),
+      second.acceptDelivery(snapshot, conflict),
+    ]);
+    expect(accepted.filter(Boolean)).toHaveLength(1);
+    const winner = accepted[0] ? delivery : conflict;
+    expect(
+      await second.acceptDelivery(snapshot, { ...winner, acceptedAt: UnixMsSchema.parse(99) })
+    ).toBe(true);
+    expect((await first.load(uuid))?.lastAcceptedDelivery).toEqual(winner);
+    const newer = { ...delivery, version: 2, acceptedAt: UnixMsSchema.parse(40) };
+    expect(await first.acceptDelivery(confirmed, newer)).toBe(true);
+    expect(await second.acceptDelivery(snapshot, winner)).toBe(false);
+    expect(await second.load(uuid)).toEqual({ ...confirmed, lastAcceptedDelivery: newer });
+  });
+
+  it('does not advance replay state on a late transaction abort', async () => {
+    const { pq1 } = open('accept-abort');
+    await pq1.reserve(pending);
+    await pq1.confirm(pending);
+    await pq1.acceptDelivery(confirmed, delivery);
+    const put = IDBObjectStore.prototype.put;
+    vi.spyOn(IDBObjectStore.prototype, 'put').mockImplementationOnce(function (
+      this: IDBObjectStore,
+      value
+    ) {
+      const request = put.call(this, value);
+      request.addEventListener('success', () => this.transaction.abort());
+      return request;
+    });
+    await expect(pq1.acceptDelivery(confirmed, { ...delivery, version: 2 })).rejects.toMatchObject({
+      code: 'KEY_STORAGE_ERROR',
+    });
+    expect((await pq1.load(uuid))?.lastAcceptedDelivery).toEqual(delivery);
   });
 
   it('rejects a late transaction abort even after add succeeds', async () => {
