@@ -1,11 +1,13 @@
 // @vitest-environment jsdom
 
-import { cleanup, render, screen, waitFor } from '@testing-library/react';
+import { cleanup, render, renderHook, screen, waitFor } from '@testing-library/react';
+import { CRYPTO_SUITE, type CryptoSuite } from '@zerolink/shared';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 const syncMock = vi.hoisted(() => {
   const instances: Array<{
     uuid: string;
+    cryptoSuite: CryptoSuite;
     options: {
       onStateChange: (update: unknown) => void;
       onChannelClosed: (reason: unknown) => void;
@@ -19,6 +21,7 @@ const syncMock = vi.hoisted(() => {
 
   class MockChannelSync {
     readonly uuid: string;
+    readonly cryptoSuite: CryptoSuite;
     readonly options: {
       onStateChange: (update: unknown) => void;
       onChannelClosed: (reason: unknown) => void;
@@ -42,9 +45,11 @@ const syncMock = vi.hoisted(() => {
         onStateChange: (update: unknown) => void;
         onChannelClosed: (reason: unknown) => void;
         onConnectionChange: (mode: 'websocket' | 'polling' | 'offline') => void;
-      }
+      },
+      cryptoSuite: CryptoSuite
     ) {
       this.uuid = uuid;
+      this.cryptoSuite = cryptoSuite;
       this.options = options;
       instances.push(this);
     }
@@ -80,6 +85,33 @@ describe('useChannelSync', () => {
 
     expect(screen.getByTestId('connection-mode').textContent).toBe('offline');
     expect(syncMock.instances).toHaveLength(0);
+  });
+
+  it('isolates callbacks across channel and suite changes without resubscribing on rerenders', () => {
+    const options = { onStateChange: vi.fn(), onChannelClosed: vi.fn() };
+    const uuid = 'abcdefghijklmnopqrstu';
+    const initialProps: { id: string; suite?: CryptoSuite } = { id: uuid };
+    const view = renderHook(({ id, suite }) => useChannelSync(id, options, suite), {
+      initialProps,
+    });
+    expect(syncMock.instances[0]?.cryptoSuite).toBe(CRYPTO_SUITE.RSA);
+    view.rerender({ id: uuid, suite: CRYPTO_SUITE.PQ1 });
+    expect(syncMock.instances[1]?.cryptoSuite).toBe(CRYPTO_SUITE.PQ1);
+    const next = { id: 'zyxwvutsrqponmlkjihgf', suite: CRYPTO_SUITE.PQ1 };
+    view.rerender(next);
+    view.rerender(next);
+    expect(syncMock.instances).toHaveLength(3);
+    for (const previous of syncMock.instances.slice(0, 2)) {
+      expect(previous.disconnect).toHaveBeenCalledTimes(1);
+      previous.options.onStateChange({ state: 'waiting' });
+      previous.options.onChannelClosed('deleted');
+      previous.options.onConnectionChange('offline');
+    }
+    expect(options.onStateChange).not.toHaveBeenCalled();
+    expect(options.onChannelClosed).not.toHaveBeenCalled();
+    expect(view.result.current.connectionMode).toBe('websocket');
+    syncMock.instances[2]?.options.onStateChange({ state: 'locked' });
+    expect(options.onStateChange).toHaveBeenCalledWith({ state: 'locked' });
   });
 
   it('connects, reacts to visibility changes, and disconnects on unmount', async () => {

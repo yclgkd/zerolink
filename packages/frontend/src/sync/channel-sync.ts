@@ -1,17 +1,27 @@
 import {
   type AdminMode,
   type ChannelState,
-  ErrorResponseSchema,
+  CRYPTO_SUITE,
+  type CryptoSuite,
   type HexString,
   POLL_INTERVAL_MS,
   PublicStatusResponseSchema,
+  parseUniqueJson,
   type SecurityProfile,
+  UUIDSchema,
   WS_CLOSE_NORMAL,
   WS_PING_INTERVAL_MS,
   WS_RECONNECT_BASE_MS,
   WS_RECONNECT_MAX_MS,
   WsServerMessageSchema,
 } from '@zerolink/shared';
+import {
+  Pq1PublicStatusSchema,
+  Pq1WsStateChangedSchema,
+  parseChannelJson,
+} from '@zerolink/shared/pq1';
+import { z } from 'zod';
+import { ApiErrorSchema, readBoundedText } from '../api/transport.ts';
 
 // ─── Types ───────────────────────────────────────────────────────────────────
 
@@ -19,11 +29,68 @@ export type ConnectionMode = 'websocket' | 'polling' | 'offline';
 export type ChannelClosedReason = 'deleted' | 'expired' | 'not_found';
 
 export interface ChannelStateUpdate {
+  readonly cryptoSuite: CryptoSuite;
   readonly state: ChannelState;
   readonly version: number;
   readonly adminMode: AdminMode;
   readonly securityProfile: SecurityProfile;
   readonly receiverPubFpr?: HexString;
+}
+
+const MAX_SNAPSHOT_BYTES = 4096;
+const [rsaState, closed, pong] = WsServerMessageSchema.options;
+const controls = [closed.strict(), pong.strict()] as const;
+const rsaMessages = z.discriminatedUnion('type', [rsaState.strict(), ...controls]);
+const pq1Messages = z.discriminatedUnion('type', [Pq1WsStateChangedSchema, ...controls]);
+const rsaStatus = PublicStatusResponseSchema.strict();
+
+type Snapshot =
+  | z.output<typeof rsaStatus>
+  | z.output<typeof Pq1PublicStatusSchema>
+  | z.output<typeof rsaState>
+  | z.output<typeof Pq1WsStateChangedSchema>;
+
+function parseMessage(data: unknown, suite: CryptoSuite) {
+  if (
+    typeof data !== 'string' ||
+    data.length > MAX_SNAPSHOT_BYTES ||
+    new TextEncoder().encode(data).byteLength > MAX_SNAPSHOT_BYTES
+  )
+    return;
+  try {
+    // Heartbeats and close frames have no suite, so select the entire union before parsing.
+    const schema = suite === CRYPTO_SUITE.PQ1 ? pq1Messages : rsaMessages;
+    return schema.parse(parseUniqueJson(data, new Set(), true));
+  } catch {
+    return;
+  }
+}
+
+function acceptsSnapshot(next: Snapshot, last: ChannelStateUpdate | null): boolean {
+  if (next.securityProfile === 'secure' && next.adminMode !== 'webauthn') return false;
+  if (next.state === 'waiting' && next.receiverPubFpr !== undefined) return false;
+  if (
+    'cryptoSuite' in next &&
+    (next.state === 'delivered' ? next.version === 0 : next.version !== 0)
+  )
+    return false;
+  if (!last) return true;
+  if (next.securityProfile !== last.securityProfile || next.adminMode !== last.adminMode)
+    return false;
+  const terminal = next.state === 'expired' || next.state === 'deleted';
+  if (
+    last.receiverPubFpr &&
+    (!terminal || next.receiverPubFpr) &&
+    last.receiverPubFpr !== next.receiverPubFpr
+  )
+    return false;
+  if (next.state === 'waiting' && last.state !== 'waiting') return false;
+  if (next.state === 'locked' && last.state === 'delivered') return false;
+  if (!('version' in next) || last.version === -1) return true; // Unversioned RSA polls.
+  if (next.version < last.version) return false;
+  // Lock keeps the current version. Every delivery increments it.
+  if (next.state !== 'delivered') return next.version === last.version;
+  return last.state === 'delivered' || next.version > last.version;
 }
 
 export interface ChannelSyncCallbacks {
@@ -45,32 +112,40 @@ export interface ChannelSyncCallbacks {
 export class ChannelSync {
   private readonly uuid: string;
   private readonly callbacks: ChannelSyncCallbacks;
+  private readonly cryptoSuite: CryptoSuite;
 
   private ws: WebSocket | null = null;
+  private wsBound = false;
   private connectionMode: ConnectionMode = 'offline';
-  private intentionalDisconnect = false;
   private reconnectAttempt = 0;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private pingTimer: ReturnType<typeof setInterval> | null = null;
   private pollTimer: ReturnType<typeof setInterval> | null = null;
-  private lastVersion = -1;
+  private activePoll: AbortController | null = null;
+  private last: ChannelStateUpdate | null = null;
   private disposed = false;
 
-  constructor(uuid: string, callbacks: ChannelSyncCallbacks) {
+  constructor(
+    uuid: string,
+    callbacks: ChannelSyncCallbacks,
+    cryptoSuite: CryptoSuite = CRYPTO_SUITE.RSA
+  ) {
     this.uuid = uuid;
     this.callbacks = callbacks;
+    this.cryptoSuite = cryptoSuite;
+    this.disposed =
+      !UUIDSchema.safeParse(uuid).success ||
+      (cryptoSuite !== CRYPTO_SUITE.RSA && cryptoSuite !== CRYPTO_SUITE.PQ1);
   }
 
   // ─── Public API ──────────────────────────────────────────────────────────
 
   connect(): void {
-    if (this.disposed) return;
-    this.intentionalDisconnect = false;
+    if (this.disposed || this.ws) return;
     this.connectWebSocket();
   }
 
   disconnect(): void {
-    this.intentionalDisconnect = true;
     this.disposed = true;
     this.cleanup();
     this.setConnectionMode('offline');
@@ -81,14 +156,8 @@ export class ChannelSync {
    */
   async handleVisibilityVisible(): Promise<void> {
     if (this.disposed) return;
-    this.intentionalDisconnect = false;
-
-    // Fetch HTTP snapshot first for immediate state
-    await this.pollOnce();
-
-    // Then reconnect WS
     this.cleanup();
-    this.connectWebSocket();
+    await this.pollOnce(true);
   }
 
   /**
@@ -96,7 +165,6 @@ export class ChannelSync {
    */
   handleVisibilityHidden(): void {
     if (this.disposed) return;
-    this.intentionalDisconnect = true;
     this.cleanup();
     this.setConnectionMode('offline');
   }
@@ -110,33 +178,35 @@ export class ChannelSync {
   private connectWebSocket(): void {
     if (this.disposed) return;
     this.clearReconnectTimer();
+    // Keep polling through failed subscriptions, even if the server repeatedly opens a socket.
+    this.startPolling();
 
     try {
       const protocol = globalThis.location.protocol === 'https:' ? 'wss:' : 'ws:';
       const url = `${protocol}//${globalThis.location.host}/api/ws/${this.uuid}`;
       const ws = new WebSocket(url);
+      this.ws = ws;
+      this.wsBound = false;
 
       ws.addEventListener('open', () => {
-        if (this.disposed) {
-          ws.close();
-          return;
-        }
-        this.ws = ws;
-        this.reconnectAttempt = 0;
-        this.setConnectionMode('websocket');
-        this.stopPolling();
+        if (this.ws !== ws) return;
         this.startPing();
-
-        // Send subscribe to get initial state snapshot
-        ws.send(JSON.stringify({ type: 'subscribe', uuid: this.uuid }));
+        ws.send(
+          JSON.stringify({
+            type: 'subscribe',
+            uuid: this.uuid,
+            ...(this.cryptoSuite === CRYPTO_SUITE.PQ1 ? { cryptoSuite: this.cryptoSuite } : {}),
+          })
+        );
+        if (this.connectionMode === 'offline') this.setConnectionMode('websocket');
       });
 
       ws.addEventListener('message', (event) => {
-        this.handleWsMessage(event.data);
+        if (this.ws === ws) this.handleWsMessage(event.data);
       });
 
       ws.addEventListener('close', () => {
-        this.handleWsDisconnect();
+        if (this.ws === ws) this.handleWsDisconnect();
       });
 
       ws.addEventListener('error', () => {
@@ -148,56 +218,60 @@ export class ChannelSync {
   }
 
   private handleWsMessage(data: unknown): void {
-    if (typeof data !== 'string') return;
-
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(data);
-    } catch {
+    const msg = parseMessage(data, this.cryptoSuite);
+    if (msg?.type === 'pong') return;
+    if (msg?.type === 'channel_closed') {
+      if (this.wsBound) this.closeChannel(msg.reason);
       return;
     }
-
-    const result = WsServerMessageSchema.safeParse(parsed);
-    if (!result.success) return;
-
-    const msg = result.data;
-
-    if (msg.type === 'pong') return;
-
-    if (msg.type === 'channel_closed') {
-      this.callbacks.onChannelClosed(msg.reason);
-      this.disconnect();
+    // A malformed or conflicting stream can no longer authenticate a suite-free close frame.
+    if (
+      !msg ||
+      msg.state === 'deleted' ||
+      msg.state === 'expired' ||
+      !acceptsSnapshot(msg, this.last)
+    ) {
+      this.wsBound = false;
+      this.startPolling();
       return;
     }
+    this.wsBound = true;
+    this.reconnectAttempt = 0;
+    this.stopPolling();
+    this.setConnectionMode('websocket');
+    this.acceptSnapshot(msg);
+  }
 
-    if (msg.type === 'state_changed') {
-      // Only accept updates with version >= lastVersion (prevent out-of-order)
-      if (msg.version >= this.lastVersion) {
-        this.lastVersion = msg.version;
-        const update: ChannelStateUpdate = msg.receiverPubFpr
-          ? {
-              state: msg.state,
-              version: msg.version,
-              adminMode: msg.adminMode,
-              securityProfile: msg.securityProfile,
-              receiverPubFpr: msg.receiverPubFpr,
-            }
-          : {
-              state: msg.state,
-              version: msg.version,
-              adminMode: msg.adminMode,
-              securityProfile: msg.securityProfile,
-            };
-        this.callbacks.onStateChange(update);
-      }
-    }
+  private acceptSnapshot(next: Snapshot): void {
+    const { state, adminMode, securityProfile, receiverPubFpr } = next;
+    const version = 'version' in next ? next.version : (this.last?.version ?? -1);
+    if (
+      this.last?.version === version &&
+      this.last.state === state &&
+      this.last.receiverPubFpr === receiverPubFpr
+    )
+      return;
+    this.last = {
+      cryptoSuite: this.cryptoSuite,
+      state,
+      version,
+      adminMode,
+      securityProfile,
+      ...(receiverPubFpr ? { receiverPubFpr } : {}),
+    };
+    this.callbacks.onStateChange(this.last);
+  }
+
+  private closeChannel(reason: ChannelClosedReason): void {
+    this.disconnect();
+    this.callbacks.onChannelClosed(reason);
   }
 
   private handleWsDisconnect(): void {
     this.stopPing();
     this.ws = null;
 
-    if (this.intentionalDisconnect || this.disposed) return;
+    if (this.disposed) return;
 
     // Start polling as fallback immediately
     this.startPolling();
@@ -232,70 +306,60 @@ export class ChannelSync {
   private startPolling(): void {
     if (this.pollTimer !== null) return;
     this.pollTimer = setInterval(() => {
-      void this.pollOnce();
+      this.setConnectionMode('polling');
+      if (!this.activePoll) void this.pollOnce();
     }, POLL_INTERVAL_MS);
   }
 
   private stopPolling(): void {
+    this.activePoll?.abort();
+    this.activePoll = null;
     if (this.pollTimer !== null) {
       clearInterval(this.pollTimer);
       this.pollTimer = null;
     }
   }
 
-  private async pollOnce(): Promise<void> {
+  private async pollOnce(reconnect = false): Promise<void> {
+    this.activePoll?.abort();
+    const poll = new AbortController();
+    this.activePoll = poll;
+    const timeout = setTimeout(() => poll.abort(), POLL_INTERVAL_MS * 2);
     try {
-      const response = await fetch(`/api/public/${this.uuid}`);
-      let payload: unknown = null;
-      try {
-        payload = await response.json();
-      } catch {
-        payload = null;
-      }
-
-      if (!response.ok) {
-        const parsedError = ErrorResponseSchema.safeParse(payload);
-        if (
-          response.status === 404 ||
-          (parsedError.success && parsedError.data.code === 'NOT_FOUND')
-        ) {
-          this.callbacks.onChannelClosed('not_found');
-          this.disconnect();
-        }
+      const response = await fetch(`/api/public/${this.uuid}`, {
+        cache: 'no-store',
+        redirect: 'error',
+        signal: poll.signal,
+      });
+      if (poll.signal.aborted || (response.status !== 200 && response.status !== 404)) return;
+      const raw = await readBoundedText(response, MAX_SNAPSHOT_BYTES);
+      if (poll.signal.aborted) return;
+      if (response.status === 404) {
+        // A legacy server may not know a pq1 channel. A bare error cannot bind its suite.
+        if (!this.last && this.cryptoSuite === CRYPTO_SUITE.PQ1) return;
+        const error = ApiErrorSchema.parse(parseUniqueJson(raw, new Set(), true));
+        if (error.code === 'NOT_FOUND') this.closeChannel('not_found');
         return;
       }
 
-      const parsed = PublicStatusResponseSchema.safeParse(payload);
-      if (!parsed.success) return;
-
-      const data = parsed.data;
-      const state = data.state;
-
-      // Terminal states
-      if (state === 'deleted' || state === 'expired') {
-        this.callbacks.onChannelClosed(state);
-        this.disconnect();
+      const snapshot =
+        this.cryptoSuite === CRYPTO_SUITE.PQ1
+          ? parseChannelJson(raw, this.cryptoSuite, Pq1PublicStatusSchema)
+          : parseChannelJson(raw, this.cryptoSuite, rsaStatus);
+      if (!acceptsSnapshot(snapshot, this.last)) return;
+      if (snapshot.state === 'deleted' || snapshot.state === 'expired') {
+        this.closeChannel(snapshot.state);
         return;
       }
-
-      // We don't have version from HTTP polling; use lastVersion to pass through
-      const update: ChannelStateUpdate = data.receiverPubFpr
-        ? {
-            state,
-            version: this.lastVersion,
-            adminMode: data.adminMode,
-            securityProfile: data.securityProfile,
-            receiverPubFpr: data.receiverPubFpr,
-          }
-        : {
-            state,
-            version: this.lastVersion,
-            adminMode: data.adminMode,
-            securityProfile: data.securityProfile,
-          };
-      this.callbacks.onStateChange(update);
+      this.acceptSnapshot(snapshot);
     } catch {
-      // Network error during poll — silently ignore, will retry
+      // Keep the last trusted state through network, protocol and parsing failures.
+    } finally {
+      clearTimeout(timeout);
+      if (this.activePoll === poll) {
+        this.activePoll = null;
+        if (reconnect) this.connectWebSocket();
+      }
     }
   }
 
@@ -307,12 +371,13 @@ export class ChannelSync {
     this.clearReconnectTimer();
 
     if (this.ws) {
+      const ws = this.ws;
+      this.ws = null;
       try {
-        this.ws.close(WS_CLOSE_NORMAL, 'disconnect');
+        ws.close(WS_CLOSE_NORMAL, 'disconnect');
       } catch {
         // Already closed
       }
-      this.ws = null;
     }
   }
 
