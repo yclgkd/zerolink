@@ -1,5 +1,10 @@
 import type { CredentialCreationOptionsJSON } from '@github/webauthn-json';
-import type { AttestationJSON } from '@zerolink/shared';
+import type {
+  AttestationJSON,
+  ECDSAPublicKeyJWK,
+  HexString,
+  WrappedPrivateKey,
+} from '@zerolink/shared';
 import {
   CHANNEL_TTL_MS,
   computeSenderAuthFingerprintFromAttestation,
@@ -61,82 +66,20 @@ export async function executeCreateChannel(
     return toError('CRYPTO_ERROR', 'create.lock-key');
   }
 
-  if (input.useCompatibilityMode) {
-    const normalizedSoftkeyPassphrase = normalizePassphrase(input.softkeyPassphrase ?? '');
-    let softkeyPubJwk: import('@zerolink/shared').ECDSAPublicKeyJWK;
-    let senderAuthFpr: import('@zerolink/shared').HexString;
-    let wrappedPrivateKey: import('@zerolink/shared').WrappedPrivateKey;
-    try {
-      const keypair = await generateSoftkeyPair();
-      softkeyPubJwk = await exportSoftkeyPublicJwk(keypair.publicKey);
-      senderAuthFpr = await computeSoftkeyPublicKeyFingerprint(softkeyPubJwk);
-      wrappedPrivateKey = await wrapSoftkeyPrivateKey(
-        keypair.privateKey,
-        normalizedSoftkeyPassphrase,
-        deps.kdfParams
-      );
-    } catch {
-      state.failCreateFinish('CRYPTO_ERROR');
-      return toError('CRYPTO_ERROR', 'create.softkey');
-    }
-
-    state.startCreateFinish();
-    const finishRes = await deps.client.createFinish({
-      adminMode: 'password',
-      uuid: input.uuid,
-      softkeyPubJwk,
-      lockKeyB64u,
-      timestamp: deps.now(),
-    });
-    if (!finishRes.ok) {
-      state.failCreateFinish(finishRes.error.code);
-      return toError(finishRes.error.code, 'create.finish');
-    }
-
-    state.completeCreateFinish(finishRes.data);
-    state.setCreatedProfile(input.profile);
-
-    return {
-      ok: true,
-      data: {
-        shareUrl: finishRes.data.shareUrl,
-        manageUrl: finishRes.data.manageUrl,
-        shareUrlWithFragment: buildShareUrlWithFragment(
-          finishRes.data.shareUrl,
-          lockSecretB64u,
-          senderAuthFpr
-        ),
-        lockSecretB64u,
-        lockKeyB64u,
-        wrappedPrivateKey,
-      },
-    };
+  const credential = await prepareAdminCredential(
+    input,
+    beginRes.data.creationOptions,
+    deps.kdfParams
+  );
+  if (!credential.ok) {
+    state.failCreateFinish(credential.error.code);
+    return credential;
   }
-
-  const regRes = await registerWithWebAuthn({
-    profile: input.profile,
-    creationOptions: beginRes.data.creationOptions as unknown as CredentialCreationOptionsJSON,
-  });
-  if (!regRes.ok) {
-    state.failCreateFinish(regRes.error.code);
-    return mapWebAuthnError(regRes.error.code, 'create.register');
-  }
-
-  let senderAuthFpr: import('@zerolink/shared').HexString;
-  try {
-    senderAuthFpr = await computeSenderAuthFingerprintFromAttestation(
-      regRes.data as AttestationJSON
-    );
-  } catch {
-    state.failCreateFinish('CRYPTO_ERROR');
-    return toError('CRYPTO_ERROR', 'create.sender-auth');
-  }
-
+  const { proof, senderAuthFpr, wrappedPrivateKey } = credential.data;
   state.startCreateFinish();
   const finishRes = await deps.client.createFinish({
-    adminMode: 'webauthn',
+    ...proof,
     uuid: input.uuid,
-    attestation: regRes.data as AttestationJSON,
     lockKeyB64u,
     timestamp: deps.now(),
   });
@@ -144,10 +87,8 @@ export async function executeCreateChannel(
     state.failCreateFinish(finishRes.error.code);
     return toError(finishRes.error.code, 'create.finish');
   }
-
   state.completeCreateFinish(finishRes.data);
   state.setCreatedProfile(input.profile);
-
   return {
     ok: true,
     data: {
@@ -160,6 +101,54 @@ export async function executeCreateChannel(
       ),
       lockSecretB64u,
       lockKeyB64u,
+      ...(wrappedPrivateKey ? { wrappedPrivateKey } : {}),
     },
   };
+}
+
+interface AdminCredential {
+  proof:
+    | { adminMode: 'password'; softkeyPubJwk: ECDSAPublicKeyJWK }
+    | { adminMode: 'webauthn'; attestation: AttestationJSON };
+  senderAuthFpr: HexString;
+  wrappedPrivateKey?: WrappedPrivateKey;
+}
+
+export async function prepareAdminCredential(
+  input: CreateChannelInput,
+  creationOptions: Record<string, unknown>,
+  kdfParams: ResolvedDeps['kdfParams']
+): Promise<CryptoOrchestratorResult<AdminCredential>> {
+  if (input.useCompatibilityMode) {
+    try {
+      const keypair = await generateSoftkeyPair();
+      const softkeyPubJwk = await exportSoftkeyPublicJwk(keypair.publicKey);
+      const senderAuthFpr = await computeSoftkeyPublicKeyFingerprint(softkeyPubJwk);
+      const wrappedPrivateKey = await wrapSoftkeyPrivateKey(
+        keypair.privateKey,
+        normalizePassphrase(input.softkeyPassphrase ?? ''),
+        kdfParams
+      );
+      return {
+        ok: true,
+        data: { proof: { adminMode: 'password', softkeyPubJwk }, senderAuthFpr, wrappedPrivateKey },
+      };
+    } catch {
+      return toError('CRYPTO_ERROR', 'create.softkey');
+    }
+  }
+  const regRes = await registerWithWebAuthn({
+    profile: input.profile,
+    creationOptions: creationOptions as unknown as CredentialCreationOptionsJSON,
+  });
+  if (!regRes.ok) return mapWebAuthnError(regRes.error.code, 'create.register');
+  try {
+    const senderAuthFpr = await computeSenderAuthFingerprintFromAttestation(regRes.data);
+    return {
+      ok: true,
+      data: { proof: { adminMode: 'webauthn', attestation: regRes.data }, senderAuthFpr },
+    };
+  } catch {
+    return toError('CRYPTO_ERROR', 'create.sender-auth');
+  }
 }
