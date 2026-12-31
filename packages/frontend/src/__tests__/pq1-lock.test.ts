@@ -85,6 +85,18 @@ beforeEach(() => {
 });
 
 describe('pq1 receiver lock', () => {
+  it('discards its own unsent reservation if the channel changes during readback', async () => {
+    const deps = setup();
+    let active = true;
+    vi.mocked(verifyXWingReceiver).mockImplementationOnce(async () => {
+      active = false;
+    });
+    expect(await executePq1Lock({ ...deps, isCurrent: () => active }, input)).toMatchObject({
+      error: { code: 'REQUEST_SUPERSEDED' },
+    });
+    expect(deps.transport.lockCommit).not.toHaveBeenCalled();
+    expect(await deps.storage.load(uuid)).toBeNull();
+  });
   it('commits only public fields after a durable readback and confirms against status', async () => {
     const deps = setup();
     const { transport, storage } = deps;

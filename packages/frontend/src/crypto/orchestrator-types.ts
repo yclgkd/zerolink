@@ -127,6 +127,7 @@ export interface Pq1LockInput {
 
 // The transport must bound response sizes and preserve raw JSON for duplicate-field checks.
 export interface Pq1LockDeps {
+  isCurrent?: () => boolean;
   transport: {
     lockBegin(request: ReturnType<typeof Pq1BeginSchema.parse>): Promise<Response>;
     lockCommit(request: ReturnType<typeof Pq1LockCommitSchema.parse>): Promise<Response>;

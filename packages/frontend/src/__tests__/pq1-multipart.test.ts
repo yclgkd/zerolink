@@ -114,6 +114,20 @@ async function fixture(storageBackend: Ref['storageBackend'] = 'r2') {
 }
 
 describe('pq1 multipart uploads', () => {
+  it.each([0, 1, 2])('stops a superseded upload after %i chunks', async (limit) => {
+    const { client, bodies, requests } = await fixture();
+    const result = await uploadPq1File(
+      client,
+      source,
+      policy,
+      receiverPubRaw,
+      binding,
+      () => bodies.length < limit
+    );
+    expect(result).toMatchObject({ ok: false, error: { code: 'REQUEST_SUPERSEDED' } });
+    expect(bodies).toHaveLength(limit);
+    expect(requests).toHaveLength(0);
+  });
   it.each([
     'r2',
     's3',

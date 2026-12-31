@@ -176,7 +176,8 @@ export async function uploadMultipartChunks(
   targets: FileUploadChunkTarget[],
   key: CryptoKey,
   baseIv: Uint8Array,
-  chunkAad: (index: number) => Uint8Array
+  chunkAad: (index: number) => Uint8Array,
+  isCurrent?: () => boolean
 ): Promise<CryptoOrchestratorResult<FileUploadCompleteChunk[]>> {
   const { file, prefixBytes, chunkSizeBytes } = source;
   const chunks: FileUploadCompleteChunk[] = [];
@@ -193,6 +194,8 @@ export async function uploadMultipartChunks(
       wipeBytes(plaintext);
       plaintext = undefined;
       const ciphertextHash = await computeSha256Hex(ciphertext);
+      if (isCurrent && !isCurrent())
+        return toError('REQUEST_SUPERSEDED', 'deliver.file-upload.chunk');
       const upload = await client.fileUploadChunk(uploadUrl, ciphertext);
       if (!upload.ok) return toError(upload.error.code, 'deliver.file-upload.chunk');
       chunks.push({
