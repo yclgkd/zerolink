@@ -9,8 +9,10 @@ import { pq1LockKey } from '@zerolink/shared/pq1';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { createApiClient, createPq1ApiClient } from '../api';
 import { createCryptoOrchestrator } from '../crypto/orchestrator';
+import { createPq1Orchestrator } from '../crypto/orchestrator-pq1';
 import { executePq1Create } from '../crypto/orchestrator-pq1-create';
 import { registerWithWebAuthn } from '../crypto/webauthn';
+import { usePq1Store } from '../stores';
 import { FAST_TEST_ARGON2ID_KDF_PARAMS } from './helpers/crypto-test-params';
 import {
   VALID_UUID as uuid,
@@ -62,6 +64,19 @@ beforeEach(() => {
 });
 
 describe('PQ1 creation', () => {
+  it('does not finish a passkey registration after leaving the channel', async () => {
+    const { deps, fetchImpl } = setup(policy, begin, links);
+    const flow = createPq1Orchestrator({ apiClient: deps.client });
+    vi.mocked(registerWithWebAuthn).mockImplementationOnce(async () => {
+      usePq1Store.getState().reset();
+      return { ok: true, data: VALID_ATTESTATION };
+    });
+    expect(await flow.createChannel(input)).toMatchObject({
+      ok: false,
+      error: { code: 'REQUEST_SUPERSEDED' },
+    });
+    expect(fetchImpl).toHaveBeenCalledTimes(2);
+  });
   it.each([
     input,
     quick,

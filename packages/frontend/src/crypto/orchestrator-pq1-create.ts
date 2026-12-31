@@ -47,7 +47,10 @@ const optionsSchema = z.strictObject({
 });
 
 export async function executePq1Create(
-  deps: Pick<ResolvedDeps, 'randomBytes' | 'now' | 'kdfParams'> & { client: Pq1ApiClient },
+  deps: Pick<ResolvedDeps, 'randomBytes' | 'now' | 'kdfParams'> & {
+    client: Pq1ApiClient;
+    isCurrent?: () => boolean;
+  },
   input: Pq1CreateInput
 ): Promise<
   CryptoOrchestratorResult<CreateChannelOutput & { cryptoSuite: typeof CRYPTO_SUITE.PQ1 }>
@@ -82,6 +85,7 @@ export async function executePq1Create(
     timestamp: deps.now(),
   });
   if (!request.success) return toError('BAD_REQUEST', 'create.validate');
+  if (deps.isCurrent && !deps.isCurrent()) return toError('REQUEST_SUPERSEDED', 'create.begin');
   const begin = await deps.client.createBegin(request.data);
   if (!begin.ok) return toError(begin.error.code, 'create.begin');
   const options = optionsSchema.safeParse(begin.data.creationOptions);
@@ -95,6 +99,8 @@ export async function executePq1Create(
     return toError('INTEGRITY_MISMATCH', 'create.begin');
   }
 
+  if (deps.isCurrent && !deps.isCurrent())
+    return toError('REQUEST_SUPERSEDED', 'create.credential');
   const credential = await prepareAdminCredential(input, options.data, deps.kdfParams);
   if (!credential.ok) return credential;
   const { proof, senderAuthFpr, wrappedPrivateKey } = credential.data;
@@ -107,6 +113,7 @@ export async function executePq1Create(
     timestamp: deps.now(),
   });
   if (!finishRequest.success) return toError('CRYPTO_ERROR', 'create.credential');
+  if (deps.isCurrent && !deps.isCurrent()) return toError('REQUEST_SUPERSEDED', 'create.finish');
   const finish = await deps.client.createFinish(finishRequest.data);
   if (!finish.ok) return toError(finish.error.code, 'create.finish');
   try {

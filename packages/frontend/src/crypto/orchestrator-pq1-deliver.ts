@@ -95,12 +95,19 @@ export async function executePq1Deliver(
     if (file) {
       const policy = await deps.client.filePolicy();
       if (!policy.ok) return toError(policy.error.code, 'deliver.file-policy');
-      const upload = await uploadPq1File(deps.client, file, policy.data.policy, receiverPubRaw, {
-        uuid,
-        version,
-        receiverPubFpr,
-        payloadKind: 'file',
-      });
+      const upload = await uploadPq1File(
+        deps.client,
+        file,
+        policy.data.policy,
+        receiverPubRaw,
+        {
+          uuid,
+          version,
+          receiverPubFpr,
+          payloadKind: 'file',
+        },
+        deps.isCurrent
+      );
       if (!upload.ok) return upload;
       // Upload sessions can outlive a management challenge. Refresh the cookie
       // and challenge together without ever re-encrypting or uploading a second copy.

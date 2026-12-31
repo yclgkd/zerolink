@@ -59,7 +59,8 @@ export async function uploadPq1File(
   file: NonNullable<DeliverSecretInput['file']>,
   policy: FileSharePolicy,
   receiverPubRaw: string,
-  binding: FileBinding
+  binding: FileBinding,
+  isCurrent?: () => boolean
 ): Promise<CryptoOrchestratorResult<Pq1FileRef>> {
   const fileBytes = file.bytes?.byteLength ?? file.blob?.size;
   if (fileBytes === undefined || (file.size !== undefined && file.size !== fileBytes)) {
@@ -77,6 +78,8 @@ export async function uploadPq1File(
     if (chunkCount > policy.maxChunks) return toError('FILE_TOO_LARGE', 'deliver.multipart');
 
     const channelUuid = binding.uuid;
+    if (isCurrent && !isCurrent())
+      return toError('REQUEST_SUPERSEDED', 'deliver.file-upload.initiate');
     const initiate = await client.fileUploadInitiate(
       Pq1FileInitiateSchema.parse({
         cryptoSuite: CRYPTO_SUITE.PQ1,
@@ -100,7 +103,8 @@ export async function uploadPq1File(
       targets.data.chunks,
       key,
       baseIv,
-      (index) => pq1ChunkAad(context, { ...dimensions, index })
+      (index) => pq1ChunkAad(context, { ...dimensions, index }),
+      isCurrent
     );
     if (!upload.ok) return upload;
 
@@ -113,6 +117,8 @@ export async function uploadPq1File(
       baseIv: encodeBase64Url(baseIv),
       chunks: upload.data,
     });
+    if (isCurrent && !isCurrent())
+      return toError('REQUEST_SUPERSEDED', 'deliver.file-upload.complete');
     const complete = await client.fileUploadComplete(request);
     if (!complete.ok) return toError(complete.error.code, 'deliver.file-upload.complete');
     const response = Pq1FileCompleteResponseSchema.safeParse(complete.data);

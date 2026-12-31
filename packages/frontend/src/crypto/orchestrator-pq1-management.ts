@@ -36,6 +36,7 @@ import { assertWithWebAuthn } from './webauthn';
 
 export type Pq1ManagementDeps = {
   client: Pq1ApiClient;
+  isCurrent?: () => boolean;
   now: () => number;
   randomBytes: (length: number) => Uint8Array;
   kdfParams?: Argon2idKdfParams | undefined;
@@ -117,10 +118,12 @@ export async function beginPq1Management(
   if (!request.success || !SecurityProfileSchema.safeParse(input.profile).success) {
     return toError('BAD_REQUEST', 'manage.validate');
   }
+  if (deps.isCurrent && !deps.isCurrent()) return toError('REQUEST_SUPERSEDED', 'manage.begin');
   const result = await deps.client.compoundBegin(request.data);
   if (!result.ok) return toError(result.error.code, 'manage.begin');
   // The response omits the UUID. Retain the original path binding locally for commit.
   const begin = { ...result.data, uuid: request.data.uuid };
+  if (deps.isCurrent && !deps.isCurrent()) return toError('REQUEST_SUPERSEDED', 'manage.begin');
   const error = validateBinding(input, begin, deps.now());
   if (error) return error;
   const auth = resolveCredential(input, begin);
@@ -146,7 +149,10 @@ export async function commitPq1Intent(
   const signed = Pq1IntentSchema.safeParse(intent);
   if (!checked.success || !signed.success) return toError('BAD_REQUEST', 'manage.validate');
   const snapshot = { ...checked.data, uuid };
-  const checkBinding = () => validateBinding(input, snapshot, deps.now(), signed.data.timestamp);
+  const checkBinding = () =>
+    deps.isCurrent && !deps.isCurrent()
+      ? toError('REQUEST_SUPERSEDED', 'manage.commit')
+      : validateBinding(input, snapshot, deps.now(), signed.data.timestamp);
   const error = checkBinding();
   if (error) return error;
   const auth = resolveCredential(input, snapshot);

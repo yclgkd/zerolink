@@ -160,6 +160,7 @@ export async function executePq1Lock(deps: Pq1LockDeps, input: Pq1LockInput): Pr
   }
   if (!(await supportsNativeXWing())) return toError('KEM_UNAVAILABLE', 'lock.crypto');
 
+  if (deps.isCurrent && !deps.isCurrent()) return toError('REQUEST_SUPERSEDED', 'lock.begin');
   let challenge: ReturnType<typeof Pq1LockBeginResponseSchema.parse>['lockChallenge'];
   try {
     const response = await deps.transport.lockBegin(begin.data);
@@ -183,6 +184,7 @@ export async function executePq1Lock(deps: Pq1LockDeps, input: Pq1LockInput): Pr
   } catch {
     return toError('CRYPTO_ERROR', 'lock.crypto');
   }
+  if (deps.isCurrent && !deps.isCurrent()) return toError('REQUEST_SUPERSEDED', 'lock.persist');
   const { receiverPubRaw, record } = candidate;
   try {
     await deps.storage.reserve(record);
@@ -222,6 +224,11 @@ export async function executePq1Lock(deps: Pq1LockDeps, input: Pq1LockInput): Pr
     return toError('CRYPTO_ERROR', 'lock.readback');
   }
 
+  if (deps.isCurrent && !deps.isCurrent()) {
+    // Only this attempt's unsent reservation may be discarded.
+    await deps.storage.discardPending(record).catch(() => false);
+    return toError('REQUEST_SUPERSEDED', 'lock.commit');
+  }
   if (request.lockedAt >= challenge.expiresAt) {
     await deps.storage.discardPending(record).catch(() => false);
     return toError('CHALLENGE_INVALID', 'lock.commit');
