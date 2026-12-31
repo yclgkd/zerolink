@@ -1,0 +1,21 @@
+# Same-origin local test worker, without production host rewrites.
+name = "zerolink-pq1-flow-test"
+main = "../../../backend/src/index.ts"
+compatibility_date = "2025-01-01"
+
+[vars]
+APP_ENV = "test"
+RP_ID = "localhost"
+RP_ORIGIN = "http://localhost:8798"
+
+[[durable_objects.bindings]]
+name = "SECRET_VAULT"
+class_name = "SecretVaultV2"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["SecretVaultV2"]
+
+[[r2_buckets]]
+binding = "FILE_BUCKET"
+bucket_name = "pq1-test-files"
